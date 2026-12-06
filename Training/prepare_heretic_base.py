@@ -6,14 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from huggingface_hub import HfApi, snapshot_download
 
-ORG_NAME = "Project-Ikusei"
+DEFAULT_ORG_NAME = "Project-Ikusei"
 
-TIER_SPECS = {
+BASE_TIER_SPECS = {
     "tane": {
         "name": "Tane",
         "emoji": "🌱",
         "base_repo": "google/gemma-4-E2B-it",
-        "heretic_repo": f"{ORG_NAME}/Tane-Heretic-Gemma-4-E2B",
+        "repo_suffix": "Tane-Heretic-Gemma-4-E2B",
         "min_disk_gb": 10,
         "min_vram_gb": 12,
     },
@@ -21,7 +21,7 @@ TIER_SPECS = {
         "name": "Naegi",
         "emoji": "🌿",
         "base_repo": "google/gemma-4-E4B-it",
-        "heretic_repo": f"{ORG_NAME}/Naegi-Heretic-Gemma-4-E4B",
+        "repo_suffix": "Naegi-Heretic-Gemma-4-E4B",
         "min_disk_gb": 20,
         "min_vram_gb": 20,
     },
@@ -29,7 +29,7 @@ TIER_SPECS = {
         "name": "Jumoku",
         "emoji": "🌳",
         "base_repo": "google/gemma-4-12B-it",
-        "heretic_repo": f"{ORG_NAME}/Jumoku-Heretic-Gemma-4-12B",
+        "repo_suffix": "Jumoku-Heretic-Gemma-4-12B",
         "min_disk_gb": 45,
         "min_vram_gb": 32,
     },
@@ -37,11 +37,24 @@ TIER_SPECS = {
         "name": "Sakura",
         "emoji": "🌸",
         "base_repo": "google/gemma-4-31B-it",
-        "heretic_repo": f"{ORG_NAME}/Sakura-Heretic-Gemma-4-31B",
+        "repo_suffix": "Sakura-Heretic-Gemma-4-31B",
         "min_disk_gb": 110,
         "min_vram_gb": 70,
     },
 }
+
+
+def build_tier_specs(hf_org: str) -> dict:
+    specs = {}
+    for tier, cfg in BASE_TIER_SPECS.items():
+        entry = dict(cfg)
+        entry["heretic_repo"] = f"{hf_org}/{cfg['repo_suffix']}"
+        specs[tier] = entry
+    return specs
+
+
+TIER_SPECS = build_tier_specs(DEFAULT_ORG_NAME)
+
 
 def remote_repo_ready(api: HfApi, repo_id: str) -> bool:
     """Returns True if the Heretic repo exists on HF and contains safetensors weights."""
@@ -52,6 +65,7 @@ def remote_repo_ready(api: HfApi, repo_id: str) -> bool:
     except Exception:
         return False
 
+
 def local_checkpoint_ready(local_dir: Path) -> bool:
     """Returns True if local directory already holds config.json and safetensors weights."""
     return (
@@ -60,8 +74,17 @@ def local_checkpoint_ready(local_dir: Path) -> bool:
         and any(local_dir.glob("*.safetensors"))
     )
 
-def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> bool:
-    spec = TIER_SPECS[tier]
+
+def preflight_check(
+    api: HfApi,
+    tier: str,
+    work_dir: Path,
+    need_build: bool,
+    hf_org: str = DEFAULT_ORG_NAME,
+    tier_specs: dict | None = None,
+) -> bool:
+    specs = tier_specs or build_tier_specs(hf_org)
+    spec = specs[tier]
     failures = []
 
     # 1. Disk space check
@@ -77,9 +100,9 @@ def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> 
     try:
         user_info = api.whoami()
         orgs = {o["name"] for o in user_info.get("orgs", [])}
-        if need_build and ORG_NAME not in orgs and user_info.get("name") != ORG_NAME:
+        if need_build and hf_org not in orgs and user_info.get("name") != hf_org:
             failures.append(
-                f"Logged in as '{user_info.get('name')}', which lacks write access to '{ORG_NAME}'."
+                f"Logged in as '{user_info.get('name')}', which lacks write access to '{hf_org}'."
             )
     except Exception as exc:
         failures.append(f"Hugging Face auth check failed (run `hf auth login`): {exc}")
@@ -118,6 +141,7 @@ def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> 
                     )
         except ImportError:
             failures.append("Missing required Python package: `torch`")
+
     if failures:
         print("=" * 72)
         print(f"HERETIC PREFLIGHT FAILED ({len(failures)} issue(s)) — Halting:")
@@ -128,7 +152,8 @@ def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> 
 
     return True
 
-def write_heretic_card(out_dir: Path, spec: dict, tier: str):
+
+def write_heretic_card(out_dir: Path, spec: dict, tier: str, hf_org: str = DEFAULT_ORG_NAME):
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     repo_short = spec["heretic_repo"].split("/")[-1]
     base_repo = spec["base_repo"]
@@ -160,7 +185,7 @@ Project Ikusei &nbsp;|&nbsp; Stage 1 Rootstock &nbsp;|&nbsp; Orthogonalized Refu
 </div>
 
 <p style="margin-bottom: 20px;">
-  <a href="/{ORG_NAME}" style="color: #f3c65f; font-weight: 600; text-decoration: none;">Project Ikusei Hub</a> &nbsp;•&nbsp;
+  <a href="/{hf_org}" style="color: #f3c65f; font-weight: 600; text-decoration: none;">Project Ikusei Hub</a> &nbsp;•&nbsp;
   <a href="/{base_repo}" style="color: #f48fb1; font-weight: 600; text-decoration: none;">Upstream Base ({base_repo})</a>
 </p>
 
@@ -185,9 +210,16 @@ Project Ikusei &nbsp;|&nbsp; Stage 1 Rootstock &nbsp;|&nbsp; Orthogonalized Refu
 """
     (out_dir / "README.md").write_text(card, encoding="utf-8")
 
-def prepare_heretic_base(tier: str, work_dir: Path, private: bool = True) -> Path:
+
+def prepare_heretic_base(
+    tier: str,
+    work_dir: Path,
+    private: bool = True,
+    hf_org: str = DEFAULT_ORG_NAME,
+) -> Path:
     api = HfApi()
-    spec = TIER_SPECS[tier]
+    specs = build_tier_specs(hf_org)
+    spec = specs[tier]
     heretic_repo = spec["heretic_repo"]
     local_dir = work_dir / heretic_repo.split("/")[-1]
 
@@ -198,14 +230,14 @@ def prepare_heretic_base(tier: str, work_dir: Path, private: bool = True) -> Pat
 
     # Fast path 2: Already exists on Hugging Face -> pull it down
     if remote_repo_ready(api, heretic_repo):
-        if not preflight_check(api, tier, work_dir, need_build=False):
+        if not preflight_check(api, tier, work_dir, need_build=False, hf_org=hf_org, tier_specs=specs):
             sys.exit(1)
         print(f"[FOUND] Downloading existing Heretic base from Hugging Face: {heretic_repo}")
         snapshot_download(repo_id=heretic_repo, local_dir=str(local_dir))
         return local_dir
 
     # Full build path: Preflight -> Heretic ablation -> Provenance card -> Upload
-    if not preflight_check(api, tier, work_dir, need_build=True):
+    if not preflight_check(api, tier, work_dir, need_build=True, hf_org=hf_org, tier_specs=specs):
         sys.exit(1)
 
     print(f"\n=== Stage 1: Running Heretic Ablation on {spec['base_repo']} ===")
@@ -218,7 +250,7 @@ def prepare_heretic_base(tier: str, work_dir: Path, private: bool = True) -> Pat
     ]
     subprocess.run(cmd, check=True)
 
-    write_heretic_card(local_dir, spec, tier)
+    write_heretic_card(local_dir, spec, tier, hf_org=hf_org)
     print(f"\n=== Uploading {heretic_repo} to Hugging Face ===")
     api.create_repo(repo_id=heretic_repo, repo_type="model", private=private, exist_ok=True)
     api.upload_large_folder(
@@ -229,11 +261,13 @@ def prepare_heretic_base(tier: str, work_dir: Path, private: bool = True) -> Pat
     print(f"[DONE] Cached {heretic_repo} and ready for Stage 2 MoE upcycling!")
     return local_dir
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tier", choices=TIER_SPECS.keys(), required=True)
+    parser.add_argument("--tier", choices=BASE_TIER_SPECS.keys(), required=True)
     parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
+    parser.add_argument("--hf-org", type=str, default=DEFAULT_ORG_NAME)
     parser.add_argument("--public", action="store_true", help="Make intermediate Heretic repo public")
     args = parser.parse_args()
 
-    prepare_heretic_base(args.tier, args.work_dir, private=not args.public)
+    prepare_heretic_base(args.tier, args.work_dir, private=not args.public, hf_org=args.hf_org)
