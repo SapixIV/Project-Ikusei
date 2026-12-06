@@ -94,7 +94,7 @@ def main():
 
             try:
                 api.add_collection_item(
-                    collection_slug=col_slugs[v["key"]],
+                    collection_slug=col_slugs[v],
                     item_id=repo_id,
                     item_type="model",
                     exists_ok=True,
