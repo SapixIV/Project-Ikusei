@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
-DEFAULT_LLAMACPP_REPO = "https://" + "https://github.com"
+DEFAULT_LLAMACPP_REPO = "https" + "://" + "github" + ".com/SapixIV/llama.cpp.git"
 
 TIERS = ("tane", "naegi", "jumoku", "sakura")
 VARIANTS = ("maia", "archivist", "playwright")
