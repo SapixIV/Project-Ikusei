@@ -243,12 +243,11 @@ def prepare_heretic_base(
     print(f"\n=== Stage 1: Running Heretic Ablation on {spec['base_repo']} ===")
     local_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        "heretic",
-        "--model", spec["base_repo"],
-        "--output-dir", str(local_dir),
-    ]
-    subprocess.run(cmd, check=True)
+cmd = [
+    "heretic",
+    "--model", spec["base_repo"],
+]
+subprocess.run(cmd, cwd=str(local_dir), check=True)
 
     write_heretic_card(local_dir, spec, tier, hf_org=hf_org)
     print(f"\n=== Uploading {heretic_repo} to Hugging Face ===")
