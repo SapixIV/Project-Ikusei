@@ -19,7 +19,7 @@ TIER_ARCH = {
         "num_routed_experts": 32,
         "num_experts_per_tok": 4,
         "num_mtp_heads": 2,
-        "min_disk_gb": 45,
+        "min_disk_gb": 20,
     },
     "naegi": {
         "name": "Naegi",
@@ -32,7 +32,7 @@ TIER_ARCH = {
         "num_routed_experts": 32,
         "num_experts_per_tok": 4,
         "num_mtp_heads": 2,
-        "min_disk_gb": 95,
+        "min_disk_gb": 45,
     },
     "jumoku": {
         "name": "Jumoku",
@@ -45,7 +45,7 @@ TIER_ARCH = {
         "num_routed_experts": 32,
         "num_experts_per_tok": 4,
         "num_mtp_heads": 2,
-        "min_disk_gb": 210,
+        "min_disk_gb": 95,
     },
     "sakura": {
         "name": "Sakura",
@@ -58,7 +58,7 @@ TIER_ARCH = {
         "num_routed_experts": 32,
         "num_experts_per_tok": 4,
         "num_mtp_heads": 2,
-        "min_disk_gb": 500,
+        "min_disk_gb": 235,
     },
 }
 
@@ -98,7 +98,6 @@ def preflight_check(tier: str, work_dir: Path) -> bool:
         print("=" * 72)
         return False
     return True
-
 def slice_and_perturb_experts(weight: torch.Tensor, num_experts: int, expert_dim: int, is_down_proj: bool, gen: torch.Generator) -> list[torch.Tensor]:
     full_dim = weight.shape[1] if is_down_proj else weight.shape[0]
     experts = []

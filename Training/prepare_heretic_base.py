@@ -14,7 +14,7 @@ TIER_SPECS = {
         "emoji": "🌱",
         "base_repo": "google/gemma-4-E2B-it",
         "heretic_repo": f"{ORG_NAME}/Tane-Heretic-Gemma-4-E2B",
-        "min_disk_gb": 25,
+        "min_disk_gb": 10,
         "min_vram_gb": 12,
     },
     "naegi": {
@@ -22,7 +22,7 @@ TIER_SPECS = {
         "emoji": "🌿",
         "base_repo": "google/gemma-4-E4B-it",
         "heretic_repo": f"{ORG_NAME}/Naegi-Heretic-Gemma-4-E4B",
-        "min_disk_gb": 50,
+        "min_disk_gb": 20,
         "min_vram_gb": 20,
     },
     "jumoku": {
@@ -30,7 +30,7 @@ TIER_SPECS = {
         "emoji": "🌳",
         "base_repo": "google/gemma-4-12B-it",
         "heretic_repo": f"{ORG_NAME}/Jumoku-Heretic-Gemma-4-12B",
-        "min_disk_gb": 110,
+        "min_disk_gb": 45,
         "min_vram_gb": 32,
     },
     "sakura": {
@@ -38,7 +38,7 @@ TIER_SPECS = {
         "emoji": "🌸",
         "base_repo": "google/gemma-4-31B-it",
         "heretic_repo": f"{ORG_NAME}/Sakura-Heretic-Gemma-4-31B",
-        "min_disk_gb": 260,
+        "min_disk_gb": 110,
         "min_vram_gb": 70,
     },
 }
@@ -59,19 +59,6 @@ def local_checkpoint_ready(local_dir: Path) -> bool:
         and (local_dir / "config.json").exists()
         and any(local_dir.glob("*.safetensors"))
     )
-
-def get_total_vram_gb() -> float:
-    try:
-        import torch
-        if not torch.cuda.is_available():
-            return 0.0
-        total_bytes = sum(
-            torch.cuda.get_device_properties(i).total_memory
-            for i in range(torch.cuda.device_count())
-        )
-        return total_bytes / (1024**3)
-    except ImportError:
-        return -1.0
 
 def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> bool:
     spec = TIER_SPECS[tier]
@@ -110,15 +97,27 @@ def preflight_check(api: HfApi, tier: str, work_dir: Path, need_build: bool) -> 
         if shutil.which("heretic") is None:
             failures.append("`heretic` CLI not found in PATH (install via `pip install heretic-llm`).")
 
-        vram_gb = get_total_vram_gb()
-        if vram_gb == 0.0:
-            failures.append("No CUDA GPU detected; Heretic ablation requires a GPU.")
-        elif vram_gb > 0 and vram_gb < spec["min_vram_gb"]:
-            failures.append(
-                f"Insufficient GPU VRAM for {spec['name']}: {vram_gb:.1f} GB detected, "
-                f"need >= {spec['min_vram_gb']} GB."
-            )
-
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                failures.append("No GPU detected (CUDA/ROCm unavailable); Heretic ablation requires GPU acceleration.")
+            else:
+                total_vram = 0.0
+                is_rocm = getattr(torch.version, "hip", None) is not None
+                for i in range(torch.cuda.device_count()):
+                    props = torch.cuda.get_device_properties(i)
+                    total_vram += props.total_memory / (1024**3)
+                    if not is_rocm and props.major < 7:
+                        failures.append(
+                            f"GPU {i} ({props.name}) is compute {props.major}.{props.minor}; Tensor Cores (7.0+ / T4+) are required."
+                        )
+                if total_vram < spec["min_vram_gb"]:
+                    failures.append(
+                        f"Insufficient GPU VRAM for {spec['name']}: {total_vram:.1f} GB detected, "
+                        f"need >= {spec['min_vram_gb']} GB."
+                    )
+        except ImportError:
+            failures.append("Missing required Python package: `torch`")
     if failures:
         print("=" * 72)
         print(f"HERETIC PREFLIGHT FAILED ({len(failures)} issue(s)) — Halting:")
