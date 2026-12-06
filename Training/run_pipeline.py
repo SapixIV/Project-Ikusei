@@ -174,4 +174,146 @@ def run_preflight(args) -> bool:
                 f"Stage 4 GGUF export selected, but model directory {final_model_dir} has no .safetensors files."
             )
 
-    if args.stage == 5 and not has_safetensors(final_model_
+    if args.stage == 5 and not has_safetensors(final_model_dir) and not has_gguf(final_model_dir):
+        failures.append(
+            f"Stage 5 upload selected, but no model/GGUF artifacts found in {final_model_dir}."
+        )
+
+    print("\n" + "-" * 78)
+    print(f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | StartStage={args.stage}")
+    print(f"Work Dir: {args.work_dir} ({free_gb:.1f} GB free)")
+    print(f"Data Dir: {args.data_dir}")
+    print(f"llama.cpp Dir: {args.llamacpp_dir} (repo: {args.llamacpp_repo})")
+    if args.ckpt_repo:
+        print(f"Checkpoint Sync Repo: {args.ckpt_repo} (every {args.ckpt_every_tokens:,} tokens)")
+    if args.resume_from:
+        print(f"Resume From: {args.resume_from}")
+    print("-" * 78)
+
+    for w in warnings:
+        print("[WARN] " + w)
+
+    if failures:
+        print("\nPREFLIGHT FAILED:")
+        for f in failures:
+            print("  - " + f)
+        return False
+
+    print("[PREFLIGHT] All checks passed.")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="End-to-end Project Ikusei cultivation pipeline.")
+    parser.add_argument("--tier", choices=TIERS.keys(), required=True)
+    parser.add_argument("--variant", choices=VARIANTS, required=True)
+    parser.add_argument("--mode", choices=["kaggle", "full"], default="kaggle")
+    parser.add_argument("--stage", type=int, choices=[1, 2, 3, 4, 5], default=1)
+    parser.add_argument("--work-dir", type=Path, default=Path.home() / "checkpoints")
+    parser.add_argument("--data-dir", type=Path, default=Path.home() / "datasets")
+    parser.add_argument("--llamacpp-dir", type=Path, default=Path.home() / "Fork" / "llama.cpp")
+    parser.add_argument("--llamacpp-repo", type=str, default=DEFAULT_LLAMACPP_REPO)
+    parser.add_argument("--hf-org", type=str, default="Project-Ikusei")
+    parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument("--skip-gguf", action="store_true")
+    parser.add_argument("--skip-upload", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID for Stage 3")
+    parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with latest Stage 3 checkpoint")
+    parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest Stage 3 checkpoint every N tokens")
+    args = parser.parse_args()
+
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+
+    if not run_preflight(args):
+        sys.exit(1)
+
+    if args.preflight_only:
+        return
+
+    tier_cfg = TIERS[args.tier]
+    final_name = format_final_name(args.tier, args.variant)
+    final_model_dir = args.work_dir / final_name
+    upcycled_dir = args.work_dir / tier_cfg["upcycled_dir"]
+
+    # Stage 1: Heretic base preparation
+    if args.stage <= 1 and not has_safetensors(final_model_dir):
+        cmd1 = [
+            sys.executable,
+            str(SCRIPTS_DIR / "prepare_heretic_base.py"),
+            "--tier", args.tier,
+            "--work-dir", str(args.work_dir),
+            "--hf-org", args.hf_org,
+        ]
+        run_step("STAGE 1/5: Heretic Base Preparation", cmd1)
+
+    # Stage 2: Sparse MoE upcycling
+    if args.stage <= 2 and not has_safetensors(final_model_dir):
+        if has_safetensors(upcycled_dir):
+            print(f"\n[SKIP] Stage 2 upcycled model already exists at: {upcycled_dir}")
+        else:
+            cmd2 = [
+                sys.executable,
+                str(SCRIPTS_DIR / "upcycle_moe.py"),
+                "--tier", args.tier,
+                "--work-dir", str(args.work_dir),
+            ]
+            run_step("STAGE 2/5: Sparse MoE + MTP Upcycling", cmd2)
+
+    # Stage 3: MoE training, 4-bit QAT & verification
+    if args.stage <= 3:
+        if has_safetensors(final_model_dir):
+            print(f"\n[SKIP] Stage 3 output already exists at: {final_model_dir}")
+        else:
+            cmd3 = [
+                sys.executable,
+                str(SCRIPTS_DIR / "train_ikusei.py"),
+                "--tier", args.tier,
+                "--variant", args.variant,
+                "--mode", args.mode,
+                "--work-dir", str(args.work_dir),
+                "--data-dir", str(args.data_dir),
+                "--grad-accum", str(args.grad_accum),
+                "--ckpt-every-tokens", str(args.ckpt_every_tokens),
+            ]
+            if args.resume_from:
+                cmd3.extend(["--resume-from", args.resume_from])
+            if args.ckpt_repo:
+                cmd3.extend(["--ckpt-repo", args.ckpt_repo])
+            run_step("STAGE 3/5: MoE Training, 4-Bit QAT & Verification", cmd3)
+
+        if has_safetensors(final_model_dir) and upcycled_dir.exists():
+            print(f"[CLEANUP] Removing intermediate upcycled folder to save disk space: {upcycled_dir}")
+            shutil.rmtree(upcycled_dir, ignore_errors=True)
+
+    # Stage 4: GGUF export & quantization
+    if args.stage <= 4 and not args.skip_gguf:
+        if has_gguf(final_model_dir):
+            print(f"\n[SKIP] Stage 4 GGUF already exists in: {final_model_dir}")
+        else:
+            ensure_llamacpp_ready(args.llamacpp_dir, args.llamacpp_repo)
+            cmd4 = [
+                sys.executable,
+                str(SCRIPTS_DIR / "export_gguf.py"),
+                "--model-dir", str(final_model_dir),
+                "--llamacpp-dir", str(args.llamacpp_dir),
+            ]
+            run_step("STAGE 4/5: GGUF Conversion & Quantization", cmd4)
+
+    # Stage 5: Upload to Hugging Face Hub
+    if args.stage <= 5 and not args.skip_upload:
+        cmd5 = [
+            sys.executable,
+            str(SCRIPTS_DIR / "upload_models.py"),
+            "--weights-dir", str(args.work_dir),
+            "--hf-org", args.hf_org,
+            "--only", final_name,
+        ]
+        run_step("STAGE 5/5: Upload Artifacts to Hugging Face Hub", cmd5)
+
+    print("\n[PIPELINE COMPLETE] Finished requested Project Ikusei stages.")
+
+
+if __name__ == "__main__":
+    main()
