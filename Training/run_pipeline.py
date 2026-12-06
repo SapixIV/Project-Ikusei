@@ -185,6 +185,7 @@ def main():
     if args.preflight_only:
         return
 
+    tier_name = TIER_SPECS[args.tier]["name"]
     final_name = get_final_model_name(args.tier, args.variant)
     final_model_dir = args.work_dir / final_name
 
@@ -196,12 +197,18 @@ def main():
 
     if args.stage <= 2:
         run_step("STAGE 2/5: Sparse MoE + MTP Upcycling", [sys.executable, str(SCRIPTS_DIR / "upcycle_moe.py"), "--tier", args.tier, "--work-dir", str(args.work_dir)])
+        for heretic_dir in args.work_dir.glob(f"{tier_name}-Heretic-*"):
+            shutil.rmtree(heretic_dir, ignore_errors=True)
+            print(f"  [CLEAN] Removed local Stage 1 Heretic cache ({heretic_dir.name}) — backed up on HF.")
 
     if args.stage <= 3:
         if has_safetensors(final_model_dir):
             print(f"\n[SKIP] Stage 3 output already exists at: {final_model_dir}")
         else:
             run_step("STAGE 3/5: MoE Training, 4-Bit QAT & Verification", [sys.executable, str(SCRIPTS_DIR / "train_ikusei.py"), "--tier", args.tier, "--variant", args.variant, "--mode", args.mode, "--work-dir", str(args.work_dir), "--data-dir", str(args.data_dir), "--grad-accum", str(args.grad_accum)])
+        for upcycled_dir in args.work_dir.glob(f"{tier_name}-Upcycled-*"):
+            shutil.rmtree(upcycled_dir, ignore_errors=True)
+            print(f"  [CLEAN] Removed local Stage 2 upcycled skeleton ({upcycled_dir.name}).")
 
     if args.stage <= 4 and not args.skip_gguf:
         ensure_llamacpp_ready(args.llamacpp_dir, args.llamacpp_repo)
