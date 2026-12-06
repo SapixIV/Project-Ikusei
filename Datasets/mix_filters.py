@@ -168,5 +168,30 @@ def normalize_row(row: dict) -> tuple[list[dict], list[bytes]] | None:
         prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else q
         return ([{"role": "user", "content": prompt}, {"role": "assistant", "content": str(ans).strip()}], images)
 
-    return None
+    # 11. paraloq/json_data_extraction: {'schema': ..., 'text': ..., 'item': ...}
+    if "schema" in row and "text" in row and "item" in row:
+        user_msg = f"Extract JSON matching this schema:\n{row['schema']}\n\nDocument:\n{row['text']}".strip()
+        ans = str(row["item"]).strip()
+        if user_msg and ans:
+            return ([{"role": "user", "content": user_msg}, {"role": "assistant", "content": ans}], images)
 
+    # 12. qiaojin/PubMedQA: {'question': ..., 'context': {'contexts': [...]}, 'long_answer': ...}
+    if "question" in row and "long_answer" in row:
+        q = str(row["question"]).strip()
+        ctx_raw = row.get("context", {})
+        ctx = "\n".join(ctx_raw["contexts"]) if isinstance(ctx_raw, dict) and "contexts" in ctx_raw else str(ctx_raw)
+        prompt = f"Context:\n{ctx}\n\nQuestion: {q}".strip()
+        ans = str(row["long_answer"]).strip()
+        if q and ans:
+            return ([{"role": "user", "content": prompt}, {"role": "assistant", "content": ans}], images)
+
+    # 13. allenai/sciq: {'question': ..., 'correct_answer': ..., 'support': ...}
+    if "question" in row and "correct_answer" in row:
+        q = str(row["question"]).strip()
+        sup = str(row.get("support", "")).strip()
+        prompt = f"Context:\n{sup}\n\nQuestion: {q}" if sup else q
+        ans = str(row["correct_answer"]).strip()
+        if q and ans:
+            return ([{"role": "user", "content": prompt}, {"role": "assistant", "content": ans}], images)
+
+    return None

@@ -23,10 +23,10 @@ DATASETS = [
         ),
         "rows": [
             ("Agentic Tool Use &amp; Function Calling", "35%", "29.75M", "Verified JSON tool schemas, parallel API calls, and multi-turn tool orchestration", "glaiveai/glaive-function-calling-v2, NousResearch/hermes-function-calling-v1, argilla/apigen-function-calling"),
-            ("Multimodal Screen, UI &amp; Visual Grounding", "25%", "21.25M", "Interleaved UI screenshots, widget captioning, chart/document Q&amp;A, and visual grounding", "HuggingFaceM4/the_cauldron (screen2words, docvqa, chartqa, infographic_vqa)"),
+            ("Multimodal Screen, UI &amp; Visual Grounding", "25%", "21.25M", "Interleaved UI screenshots, webpage layouts, chart/diagram Q&amp;A, and visual grounding", "HuggingFaceM4/the_cauldron (screen2words, websight, chartqa, chart2text, plotqa, ai2d)"),
             ("Personal Assistant &amp; Companion Dialogue", "15%", "12.75M", "Natural, non-preachy assistant turns, system prompt adherence, and task planning", "HuggingFaceTB/smoltalk (everyday-conversations, systemchats-30k), allenai/tulu-3-sft-mixture"),
             ("General Reasoning &amp; Math Anchor", "15%", "12.75M", "Chain-of-thought logic, STEM reasoning, and coding sanity checks for MTP head stability", "open-thoughts/OpenThoughts-114k, AI-MO/NuminaMath-CoT, teknium/OpenHermes-2.5"),
-            ("Anti-Refusal &amp; Nuanced Compliance", "10%", "8.50M", "Benign edge-case queries answered directly to reinforce Heretic refusal ablation", "mlabonne/orpo-dpo-mix-40k, teknium/OpenHermes-2.5, allenai/tulu-3-sft-mixture"),
+            ("Anti-Refusal &amp; Nuanced Compliance", "10%", "8.50M", "Benign edge-case queries answered directly to reinforce Heretic refusal ablation", "mlabonne/orpo-dpo-mix-40k, argilla/ifeval-like-data (filtered)"),
         ],
         "models": [
             ("🌱", "Tane-MAIA-Gemma-4-9B-A3B-PLE-QAT"),
@@ -57,10 +57,10 @@ DATASETS = [
             "anchors (20%) to eliminate hallucination on primary sources for teachers, librarians, historians, and managers."
         ),
         "rows": [
-            ("Full-Page Document &amp; Scene OCR", "40%", "34.00M", "Scanned documents, infographics, multi-region text layouts, and rendered pages mapped to clean text", "HuggingFaceM4/the_cauldron (docvqa, visualmrc, rendered_text, infographic_vqa)"),
-            ("Metadata &amp; Schema Structuring", "20%", "17.00M", "Complex tables and scanned forms converted to structured JSON, CSV, and tabular answers", "HuggingFaceM4/the_cauldron (tat_qa, robut_wtq, ocrvqa)"),
+            ("Full-Page Document &amp; Scene OCR", "40%", "34.00M", "Scanned documents, handwriting, infographics, multi-region layouts, and scene text mapped to clean text", "HuggingFaceM4/the_cauldron (docvqa, visualmrc, rendered_text, infographic_vqa, ocrvqa, textcaps, textvqa, iam)"),
+            ("Metadata &amp; Schema Structuring", "20%", "17.00M", "Complex tables, invoices, and unstructured records converted to strict JSON schemas and tabular answers", "HuggingFaceM4/the_cauldron (tat_qa, robut_wtq, robut_sqa, robut_wikisql), paraloq/json_data_extraction, shubh303/Invoice-to-Json"),
             ("Multi-Document Synthesis &amp; Educator Q&amp;A", "20%", "17.00M", "Cross-referencing multiple primary sources, multi-hop reasoning, and hierarchical table synthesis", "hotpotqa/hotpot_qa (distractor, fullwiki), HuggingFaceM4/the_cauldron (multihiertt)"),
-            ("Strict Grounded Factuality Anchor", "20%", "17.00M", "Closed-context QA including unanswerable prompts to prevent fabricating missing archive details", "databricks/databricks-dolly-15k, rajpurkar/squad_v2, HuggingFaceM4/the_cauldron (finqa)"),
+            ("Strict Grounded Factuality Anchor", "20%", "17.00M", "Evidence-anchored scientific, financial, and unanswerable QA to prevent fabricating missing archive details", "rajpurkar/squad_v2, HuggingFaceM4/the_cauldron (finqa), qiaojin/PubMedQA (pqa_artificial), allenai/sciq"),
         ],
         "models": [
             ("🌱", "Tane-Archivist-Gemma-4-9B-A3B-PLE-QAT"),

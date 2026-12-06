@@ -6,14 +6,8 @@ TARGET_SHARD_TOKENS = 10_000_000
 TOKENS_PER_IMAGE = 256
 
 FALLBACK_SOURCES = {
-    "Project-Ikusei-MAIA-Mix": [
-        ("allenai/tulu-3-sft-mixture", None, "train"),
-        ("teknium/OpenHermes-2.5", None, "train"),
-    ],
-    "Project-Ikusei-Archivist-Mix": [
-        ("HuggingFaceM4/the_cauldron", "docvqa", "train"),
-        ("teknium/OpenHermes-2.5", None, "train"),
-    ],
+    "Project-Ikusei-MAIA-Mix": [],
+    "Project-Ikusei-Archivist-Mix": [],
     "Project-Ikusei-Playwright-Mix": [
         ("anthracite-org/stheno-filtered-v1.1", None, "train"),
         ("teknium/OpenHermes-2.5", None, "train"),
@@ -29,9 +23,11 @@ MIX_RECIPES = {
         ]),
         ("multimodal_ui", 0.25, [
             ("HuggingFaceM4/the_cauldron", "screen2words", "train"),
-            ("HuggingFaceM4/the_cauldron", "docvqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "websight", "train"),
             ("HuggingFaceM4/the_cauldron", "chartqa", "train"),
-            ("HuggingFaceM4/the_cauldron", "infographic_vqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "chart2text", "train"),
+            ("HuggingFaceM4/the_cauldron", "plotqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "ai2d", "train"),
         ]),
         ("assistant_dialogue", 0.15, [
             ("HuggingFaceTB/smoltalk", "everyday-conversations", "train"),
@@ -45,8 +41,7 @@ MIX_RECIPES = {
         ]),
         ("compliance_anchor", 0.10, [
             ("mlabonne/orpo-dpo-mix-40k", None, "train"),
-            ("teknium/OpenHermes-2.5", None, "train"),
-            ("allenai/tulu-3-sft-mixture", None, "train"),
+            ("argilla/ifeval-like-data", "filtered", "train"),
         ]),
     ],
     "Project-Ikusei-Archivist-Mix": [
@@ -55,11 +50,18 @@ MIX_RECIPES = {
             ("HuggingFaceM4/the_cauldron", "visualmrc", "train"),
             ("HuggingFaceM4/the_cauldron", "rendered_text", "train"),
             ("HuggingFaceM4/the_cauldron", "infographic_vqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "ocrvqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "textcaps", "train"),
+            ("HuggingFaceM4/the_cauldron", "textvqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "iam", "train"),
         ]),
         ("metadata_schemas", 0.20, [
             ("HuggingFaceM4/the_cauldron", "tat_qa", "train"),
             ("HuggingFaceM4/the_cauldron", "robut_wtq", "train"),
-            ("HuggingFaceM4/the_cauldron", "ocrvqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "robut_sqa", "train"),
+            ("HuggingFaceM4/the_cauldron", "robut_wikisql", "train"),
+            ("paraloq/json_data_extraction", None, "train"),
+            ("shubh303/Invoice-to-Json", None, "train"),
         ]),
         ("multi_doc_synthesis", 0.20, [
             ("hotpotqa/hotpot_qa", "distractor", "train"),
@@ -67,9 +69,10 @@ MIX_RECIPES = {
             ("HuggingFaceM4/the_cauldron", "multihiertt", "train"),
         ]),
         ("grounded_factuality", 0.20, [
-            ("databricks/databricks-dolly-15k", None, "train"),
             ("rajpurkar/squad_v2", None, "train"),
             ("HuggingFaceM4/the_cauldron", "finqa", "train"),
+            ("qiaojin/PubMedQA", "pqa_artificial", "train"),
+            ("allenai/sciq", None, "train"),
         ]),
     ],
     "Project-Ikusei-Playwright-Mix": [

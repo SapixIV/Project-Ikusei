@@ -1,7 +1,9 @@
 import json
+import os
 import random
 import shutil
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -22,17 +24,38 @@ from mix_recipes import (
 )
 
 TOKENIZER_ID = "google/gemma-4-E2B-it"
+BATCH_SIZE = 64
+NUM_WORKERS = min(8, os.cpu_count() or 4)
 
-class Gemma4TokenCounter:
-    """Fast token counter using Gemma 4's tokenizer.json directly without upgrading transformers."""
-    def __init__(self, repo_id: str):
-        tok_file = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(tok_file)
+_WORKER_TOKENIZER: Tokenizer | None = None
 
-    def count_tokens(self, messages: list[dict], num_images: int) -> int:
-        text = "\n".join(f"<start_of_turn>{m['role']}\n{m['content']}<end_of_turn>" for m in messages)
-        text_tokens = len(self.tokenizer.encode(text, add_special_tokens=True).ids)
-        return text_tokens + (num_images * TOKENS_PER_IMAGE)
+
+def _init_worker(tok_path: str):
+    global _WORKER_TOKENIZER
+    _WORKER_TOKENIZER = Tokenizer.from_file(tok_path)
+
+
+def _process_row(args: tuple[dict, bool]) -> dict | None:
+    row, filter_slop = args
+    parsed = normalize_row(row)
+    if not parsed:
+        return None
+
+    messages, images = parsed
+    joined = "\n".join(m["content"] for m in messages)
+    if not is_clean_text(joined, filter_slop=filter_slop):
+        return None
+
+    text = "\n".join(f"<start_of_turn>{m['role']}\n{m['content']}<end_of_turn>" for m in messages)
+    text_tokens = len(_WORKER_TOKENIZER.encode(text, add_special_tokens=True).ids)
+    tok_count = text_tokens + (len(images) * TOKENS_PER_IMAGE)
+
+    return {
+        "messages_json": json.dumps(messages, ensure_ascii=False),
+        "images": images,
+        "num_tokens": tok_count,
+    }
+
 
 def is_mix_complete(mix_name: str) -> bool:
     """Returns True only if train, qat, and verify Parquet shards all exist."""
@@ -43,6 +66,7 @@ def is_mix_complete(mix_name: str) -> bool:
         data_dir / "verify-0000.parquet",
     ]
     return all(p.exists() and p.stat().st_size > 0 for p in required)
+
 
 def verify_all_sources() -> bool:
     """Tests 1 row from every unbuilt mix's primary & fallback sources before streaming."""
@@ -95,20 +119,21 @@ def verify_all_sources() -> bool:
 
     print("\nAll preflight checks passed! Starting dataset build...\n")
     return True
-
 def stream_bucket_examples(
+    bucket_name: str,
     sources: list,
-    counter: Gemma4TokenCounter,
+    pool: ProcessPoolExecutor,
     target_tokens: int,
     filter_slop: bool,
     fallback_sources: list | None = None,
+    seed: int = 42,
 ):
     def open_streams(src_list):
         opened = []
         for repo_id, config_name, split in src_list:
             try:
                 ds = load_dataset(repo_id, config_name, split=split, streaming=True)
-                opened.append(iter(ds.shuffle(seed=42, buffer_size=128)))
+                opened.append(iter(ds.shuffle(seed=seed, buffer_size=128)))
             except Exception as exc:
                 print(f"  [WARN] Could not open {repo_id} ({config_name}): {exc}")
         return opened
@@ -121,73 +146,77 @@ def stream_bucket_examples(
 
     pbar = tqdm(total=target_tokens, unit="tok", leave=False)
     while collected_tokens < target_tokens:
-        if not streams:
-            if not using_fallback and fallback_sources:
-                remaining = target_tokens - collected_tokens
-                print(f"  [FALLBACK] Primary streams exhausted ({remaining:,} tokens left); switching to fallback pool...")
-                streams = open_streams(fallback_sources)
-                using_fallback = True
-                stream_idx = 0
+        raw_batch = []
+        while len(raw_batch) < BATCH_SIZE:
             if not streams:
+                if not using_fallback and fallback_sources:
+                    remaining = target_tokens - collected_tokens
+                    print(f"  [FALLBACK] Primary streams exhausted ({remaining:,} tokens left); switching to fallback pool...")
+                    streams = open_streams(fallback_sources)
+                    using_fallback = True
+                    stream_idx = 0
+                if not streams:
+                    break
+
+            idx = stream_idx % len(streams)
+            it = streams[idx]
+            stream_idx += 1
+            try:
+                raw_batch.append((next(it), filter_slop))
+            except StopIteration:
+                streams.pop(idx)
+
+        if not raw_batch and not streams:
+            pbar.close()
+            raise RuntimeError(
+                f"Bucket '{bucket_name}' exhausted all streams at {collected_tokens:,} / {target_tokens:,} tokens!"
+            )
+
+        for result in pool.map(_process_row, raw_batch, chunksize=8):
+            if result is None:
+                continue
+            collected_examples.append(result)
+            tok_count = result["num_tokens"]
+            collected_tokens += tok_count
+            pbar.update(min(tok_count, max(0, target_tokens - (collected_tokens - tok_count))))
+            if collected_tokens >= target_tokens:
                 break
-
-        it = streams[stream_idx % len(streams)]
-        stream_idx += 1
-        try:
-            row = next(it)
-        except StopIteration:
-            streams.pop((stream_idx - 1) % len(streams))
-            continue
-
-        parsed = normalize_row(row)
-        if not parsed:
-            continue
-
-        messages, images = parsed
-        joined = "\n".join(m["content"] for m in messages)
-        if not is_clean_text(joined, filter_slop=filter_slop):
-            continue
-
-        tok_count = counter.count_tokens(messages, len(images))
-        collected_examples.append({
-            "messages_json": json.dumps(messages, ensure_ascii=False),
-            "images": images,
-            "num_tokens": tok_count,
-        })
-        collected_tokens += tok_count
-        pbar.update(min(tok_count, max(0, target_tokens - (collected_tokens - tok_count))))
 
     pbar.close()
     return collected_examples
 
+
 def write_multimodal_shards(examples: list[dict], out_dir: Path, prefix: str):
     out_dir.mkdir(parents=True, exist_ok=True)
-    shard_items = []
-    shard_tokens = 0
-    shard_num = 0
+    shards: list[list[dict]] = []
+    cur_items: list[dict] = []
+    cur_tokens = 0
 
-    def flush():
-        nonlocal shard_items, shard_tokens, shard_num
-        if not shard_items:
-            return
+    for ex in examples:
+        cur_items.append(ex)
+        cur_tokens += ex["num_tokens"]
+        if cur_tokens >= TARGET_SHARD_TOKENS:
+            shards.append(cur_items)
+            cur_items = []
+            cur_tokens = 0
+
+    if cur_items:
+        if shards and cur_tokens < 1_000_000:
+            shards[-1].extend(cur_items)
+        else:
+            shards.append(cur_items)
+
+    for shard_num, items in enumerate(shards):
+        total_tok = sum(x["num_tokens"] for x in items)
         table = pa.Table.from_pydict({
-            "messages": [json.loads(x["messages_json"]) for x in shard_items],
-            "images": [x["images"] for x in shard_items],
-            "num_tokens": [x["num_tokens"] for x in shard_items],
+            "messages": [json.loads(x["messages_json"]) for x in items],
+            "images": [x["images"] for x in items],
+            "num_tokens": [x["num_tokens"] for x in items],
         })
         path = out_dir / f"{prefix}-{shard_num:04d}.parquet"
         pq.write_table(table, path, compression="zstd")
-        print(f"  Saved {path} ({len(shard_items):,} examples | ~{shard_tokens:,} tokens)")
-        shard_items = []
-        shard_tokens = 0
-        shard_num += 1
+        print(f"  Saved {path} ({len(items):,} examples | ~{total_tok:,} tokens)")
 
-    for ex in examples:
-        shard_items.append(ex)
-        shard_tokens += ex["num_tokens"]
-        if shard_tokens >= TARGET_SHARD_TOKENS:
-            flush()
-    flush()
 
 def slice_by_token_budget(examples: list[dict], budget: int, start_idx: int) -> tuple[list[dict], int]:
     picked = []
@@ -199,7 +228,8 @@ def slice_by_token_budget(examples: list[dict], budget: int, start_idx: int) -> 
         idx += 1
     return picked, idx
 
-def build_mix(mix_name: str, buckets: list, counter: Gemma4TokenCounter):
+
+def build_mix(mix_name: str, buckets: list, pool: ProcessPoolExecutor):
     if is_mix_complete(mix_name):
         print(f"\n[SKIP] {mix_name} already has complete train/qat/verify shards.")
         return
@@ -215,10 +245,18 @@ def build_mix(mix_name: str, buckets: list, counter: Gemma4TokenCounter):
     fallbacks = FALLBACK_SOURCES.get(mix_name, [])
     all_examples = []
 
-    for bucket_name, weight, sources in buckets:
+    for bucket_idx, (bucket_name, weight, sources) in enumerate(buckets):
         bucket_tokens = int(total_target * weight)
         print(f"Sampling bucket '{bucket_name}' ({weight:.0%} -> {bucket_tokens:,} tokens)...")
-        exs = stream_bucket_examples(sources, counter, bucket_tokens, filter_slop, fallbacks)
+        exs = stream_bucket_examples(
+            bucket_name=bucket_name,
+            sources=sources,
+            pool=pool,
+            target_tokens=bucket_tokens,
+            filter_slop=filter_slop,
+            fallback_sources=fallbacks,
+            seed=42 + bucket_idx,
+        )
         all_examples.extend(exs)
 
     random.seed(42)
@@ -236,14 +274,17 @@ def build_mix(mix_name: str, buckets: list, counter: Gemma4TokenCounter):
     write_multimodal_shards(qat_split, base_dir, "qat")
     write_multimodal_shards(verify_split, base_dir, "verify")
 
+
 def main():
     if not verify_all_sources():
         sys.exit(1)
 
-    print(f"Loading tokenizer: {TOKENIZER_ID}")
-    counter = Gemma4TokenCounter(TOKENIZER_ID)
-    for mix_name, buckets in MIX_RECIPES.items():
-        build_mix(mix_name, buckets, counter)
+    print(f"Loading tokenizer ({TOKENIZER_ID}) across {NUM_WORKERS} worker processes...")
+    tok_file = hf_hub_download(repo_id=TOKENIZER_ID, filename="tokenizer.json")
+    with ProcessPoolExecutor(max_workers=NUM_WORKERS, initializer=_init_worker, initargs=(tok_file,)) as pool:
+        for mix_name, buckets in MIX_RECIPES.items():
+            build_mix(mix_name, buckets, pool)
+
 
 if __name__ == "__main__":
     main()

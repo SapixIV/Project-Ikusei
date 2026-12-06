@@ -17,6 +17,7 @@ tags:
 - sparse-upcycling
 - mtp
 - multi-token-prediction
+- vision
 - abliterated
 - heretic
 - qat
@@ -125,6 +126,7 @@ Project Ikusei &nbsp;|&nbsp; Sparse-Upcycled Fine-Grained MoE &nbsp;|&nbsp; Mult
 <h3 style="color: #f3c65f; margin-bottom: 8px;">Architecture Specs (Sakura / Flagship Bloom / 31B Tier)</h3>
 <ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 20px;">
   <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Topology:</b> 32 Routed Experts (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">1/8</code> FFN width) + 1 Full-Width Shared Backbone Expert + MTP Heads</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Input Modalities:</b> Text & Image</li>
   <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Dimensions (L / H / I / Expert I):</b> <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">60L / 5,376 / 21,504 / 2,688</code></li>
   <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Active Compute / Token:</b> ~38.51B parameters</li>
   <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Total Parameters:</b> ~113.95B parameters</li>

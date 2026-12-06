@@ -67,6 +67,7 @@ def build_html_matrix(current_tier_key: str, current_variant_key: str) -> str:
         '  </tbody>',
         '</table>',
     ])
+
 def render_model_card(tier: dict, variant: dict) -> str:
     repo_name = get_repo_name(tier, variant)
     dataset_repo = DATASET_REPOS[variant["name"]]
@@ -77,11 +78,30 @@ def render_model_card(tier: dict, variant: dict) -> str:
     code_style = 'background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;'
     apache_url = "https" + "://www.apache.org/licenses/LICENSE-2.0"
 
+    tag_list = [
+        "project-ikusei",
+        "gemma4",
+        "moe",
+        "sparse-upcycling",
+        "mtp",
+        "multi-token-prediction",
+        "vision",
+    ]
+    if tier.get("supports_audio"):
+        tag_list.append("audio")
+    tag_list.extend([
+        "abliterated",
+        "heretic",
+        "qat",
+        variant["key"],
+        tier["key"],
+    ])
+    tags_yaml = "tags:\n" + "\n".join(f"- {tag}" for tag in tag_list)
+
     intended_items = "\n".join(
         f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">{head}</b> {body}</li>'
         for head, body in variant["intended_use"]
     )
-
     lines = [
         "---",
         "license: apache-2.0",
@@ -91,11 +111,7 @@ def render_model_card(tier: dict, variant: dict) -> str:
         f"base_model:\n- {tier['base_repo']}\n- {heretic_repo}",
         "base_model_relation: finetune",
         f"datasets:\n- {dataset_repo}",
-        (
-            "tags:\n- project-ikusei\n- gemma4\n- moe\n- sparse-upcycling\n"
-            f"- mtp\n- multi-token-prediction\n- abliterated\n- heretic\n- qat\n"
-            f"- {variant['key']}\n- {tier['key']}"
-        ),
+        tags_yaml,
         "---\n",
         '<div style="background-color: #111814; color: #e2e8e4; padding: 28px; border-radius: 12px; border: 1px solid #26382d; font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, sans-serif; line-height: 1.6;">\n',
         f'<h1 style="color: #f3c65f; margin: 0 0 8px 0; font-size: 26px;">{tier["emoji"]} {repo_name}</h1>\n',
@@ -135,6 +151,7 @@ def render_model_card(tier: dict, variant: dict) -> str:
         f'<h3 style="color: #f3c65f; margin-bottom: 8px;">Architecture Specs ({tier["name"]} / {tier["tier_label"]})</h3>',
         '<ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 20px;">',
         f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Topology:</b> 32 Routed Experts (<code style="{code_style}">1/8</code> FFN width) + 1 Full-Width Shared Backbone Expert + MTP Heads</li>',
+        f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Input Modalities:</b> {tier["modalities"]}</li>',
         f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Dimensions (L / H / I / Expert I):</b> <code style="{code_style}">{tier["dims"]}</code></li>',
         f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Active Compute / Token:</b> ~{tier["active_params"]} parameters</li>',
         f'  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Total Parameters:</b> ~{tier["total_params"]} parameters</li>',

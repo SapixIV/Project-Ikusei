@@ -25,6 +25,8 @@ TIERS = [
         "q4_size": "~5.1 GiB",
         "dims": "35L / 1,536 / 6,144 / 768",
         "ple": "Included (5.10B base w/ PLE; 2.30B effective)",
+        "modalities": "Text, Image & Audio",
+        "supports_audio": True,
     },
     {
         "key": "naegi",
@@ -40,6 +42,8 @@ TIERS = [
         "q4_size": "~11.9 GiB",
         "dims": "42L / 2,560 / 10,240 / 1,280",
         "ple": "Included (8.00B base w/ PLE; 4.50B effective)",
+        "modalities": "Text, Image & Audio",
+        "supports_audio": True,
     },
     {
         "key": "jumoku",
@@ -55,6 +59,8 @@ TIERS = [
         "q4_size": "~25.7 GiB",
         "dims": "48L / 3,840 / 15,360 / 1,920",
         "ple": "None",
+        "modalities": "Text & Image",
+        "supports_audio": False,
     },
     {
         "key": "sakura",
@@ -70,6 +76,8 @@ TIERS = [
         "q4_size": "~63.8 GiB",
         "dims": "60L / 5,376 / 21,504 / 2,688",
         "ple": "None",
+        "modalities": "Text & Image",
+        "supports_audio": False,
     },
 ]
 

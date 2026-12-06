@@ -42,7 +42,7 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
       <th style="padding: 10px; border: 1px solid #2a3f32;">Share</th>
       <th style="padding: 10px; border: 1px solid #2a3f32;">Tokens</th>
       <th style="padding: 10px; border: 1px solid #2a3f32;">Target Data Format &amp; Content</th>
-      <th style="padding: 10px; border: 1px solid #2a3f32;">Upgraded Seed Recipes</th>
+      <th style="padding: 10px; border: 1px solid #2a3f32;">Verified Seed Recipes</th>
     </tr>
   </thead>
   <tbody>
@@ -51,38 +51,48 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
       <td style="padding: 10px; border: 1px solid #2a3f32;">35%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">29.75M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Verified JSON tool schemas, parallel API calls, and multi-turn tool orchestration</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">Salesforce/xlam-function-calling-60k</code>, <code style="color: #f48fb1;">NousResearch/hermes-function-calling-v1</code>, <code style="color: #f48fb1;">argilla/apigen-function-calling</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">glaiveai/glaive-function-calling-v2</code>, <code style="color: #f48fb1;">NousResearch/hermes-function-calling-v1</code>, <code style="color: #f48fb1;">argilla/apigen-function-calling</code></td>
     </tr>
     <tr style="background-color: #121a15;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Multimodal Screen, UI &amp; Visual Grounding</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">25%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">21.25M</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;">Interleaved UI screenshots, widget captioning, chart/document Q&amp;A, and visual grounding</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">HuggingFaceM4/the_cauldron</code>, <code style="color: #f48fb1;">OS-Copilot/OS-Atlas-data</code>, <code style="color: #f48fb1;">rootsautomation/ScreenSpot</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;">Interleaved UI screenshots, webpage layouts, chart/diagram Q&amp;A, and visual grounding</td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">HuggingFaceM4/the_cauldron (screen2words</code>, <code style="color: #f48fb1;">websight</code>, <code style="color: #f48fb1;">chartqa</code>, <code style="color: #f48fb1;">chart2text</code>, <code style="color: #f48fb1;">plotqa</code>, <code style="color: #f48fb1;">ai2d)</code></td>
     </tr>
     <tr style="background-color: #151e19;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Personal Assistant &amp; Companion Dialogue</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">15%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">12.75M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Natural, non-preachy assistant turns, system prompt adherence, and task planning</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">HuggingFaceTB/smoltalk</code>, <code style="color: #f48fb1;">allenai/tulu-3-sft-mixture (filtered)</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">HuggingFaceTB/smoltalk (everyday-conversations</code>, <code style="color: #f48fb1;">systemchats-30k)</code>, <code style="color: #f48fb1;">allenai/tulu-3-sft-mixture</code></td>
     </tr>
     <tr style="background-color: #121a15;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">General Reasoning &amp; Math Anchor</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">15%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">12.75M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Chain-of-thought logic, STEM reasoning, and coding sanity checks for MTP head stability</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">open-thoughts/OpenThoughts-114k</code>, <code style="color: #f48fb1;">AI-MO/NuminaMath-CoT</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">open-thoughts/OpenThoughts-114k</code>, <code style="color: #f48fb1;">AI-MO/NuminaMath-CoT</code>, <code style="color: #f48fb1;">teknium/OpenHermes-2.5</code></td>
     </tr>
     <tr style="background-color: #151e19;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Anti-Refusal &amp; Nuanced Compliance</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">10%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">8.50M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Benign edge-case queries answered directly to reinforce Heretic refusal ablation</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">mlabonne/orpo-dpo-mix-40k (chosen</code>, <code style="color: #f48fb1;">filtered)</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">mlabonne/orpo-dpo-mix-40k</code>, <code style="color: #f48fb1;">argilla/ifeval-like-data (filtered)</code></td>
     </tr>
   </tbody>
 </table>
+
+<hr style="border: 0; border-top: 1px solid #26382d; margin: 22px 0;" />
+
+<h3 style="color: #f3c65f; margin-bottom: 8px;">Dataset Architecture &amp; Splits</h3>
+<ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 20px;">
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Parquet Schema:</b> Stores multi-turn Gemma 4 chat conversations (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">messages</code>), RGB JPEG-compressed images (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">images</code>, max 1024px @ Q85), and exact token counts (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">num_tokens</code>, including 256 visual tokens/image).</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Two-Level Interleaving:</b> Round-robin sampled across sources per bucket with a shuffle buffer, followed by a global cross-bucket shuffle (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">seed=42</code>) so every batch sees balanced domain and anchor ratios.</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Disjoint Pipeline Splits:</b> Partitioned into <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">train</code> (60M tokens for MoE/MTP training), <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">qat</code> (15M tokens for 4-bit QAT calibration), and <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">verify</code> (10M tokens for post-QAT verification).</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Hygiene Filtering:</b> Automated regex filtering strips residual assistant refusals and repetitive AI clichés while preserving natural dialogue.</li>
+</ul>
 
 <hr style="border: 0; border-top: 1px solid #26382d; margin: 22px 0;" />
 
@@ -98,7 +108,7 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
 
 <h3 style="color: #f3c65f; margin-bottom: 8px;">Version Changelog</h3>
 <ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 0;">
-  <li><b style="color: #ffffff;"><code>v1.0</code> (Initial Release):</b> 85M-token batch-interleaved corpus (60M train / 15M QAT / 10M verification) packed at 16K context across 5 weighted buckets (75% agentic/multimodal PA core, 25% reasoning &amp; compliance anchor).</li>
+  <li><b style="color: #ffffff;"><code>v1.0</code> (Initial Release):</b> 85M-token batch-interleaved multimodal corpus (60M train / 15M QAT / 10M verification) across 5 weighted buckets (75% agentic/multimodal PA core, 25% reasoning &amp; compliance anchor).</li>
 </ul>
 
 </div>

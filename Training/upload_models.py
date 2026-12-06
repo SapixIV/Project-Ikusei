@@ -1,9 +1,21 @@
 import argparse
+import importlib.util
 import sys
 from pathlib import Path
 from huggingface_hub import HfApi
-from config import HF_NAMESPACE, OUTPUT_DIR, TIERS, VARIANTS
-from generate_cards import get_repo_name
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+README_DIR = ROOT_DIR / "readme"
+sys.path.insert(0, str(README_DIR))
+
+from config import HF_NAMESPACE, TIERS, VARIANTS
+
+spec = importlib.util.spec_from_file_location("generate_cards", README_DIR / "generate-cards.py")
+gen_cards = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen_cards)
+get_repo_name = gen_cards.get_repo_name
+
+DEFAULT_CARDS_DIR = README_DIR / "model_cards"
 
 COLLECTIONS = {
     "maia": ("Project Ikusei: MAIA Series", "Sparse-upcycled Gemma 4 MoE + MTP models tuned for multimodal personal assistance and agentic tool calling."),
@@ -26,7 +38,7 @@ def preflight_check(api: HfApi, cards_dir: Path) -> bool:
             repo_name = get_repo_name(t, v)
             readme = cards_dir / repo_name / "README.md"
             if not readme.exists() or readme.stat().st_size == 0:
-                failures.append(f"Missing {readme} (run `python generate_cards.py` first)")
+                failures.append(f"Missing {readme} (run `python readme/generate-cards.py` first)")
 
     if failures:
         print("=" * 72)
@@ -39,7 +51,7 @@ def preflight_check(api: HfApi, cards_dir: Path) -> bool:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cards-dir", type=Path, default=OUTPUT_DIR)
+    parser.add_argument("--cards-dir", type=Path, default=DEFAULT_CARDS_DIR)
     parser.add_argument("--weights-dir", type=Path, default=None, help="Optional folder containing trained model subdirectories")
     args = parser.parse_args()
 
@@ -47,7 +59,6 @@ def main():
     if not preflight_check(api, args.cards_dir):
         sys.exit(1)
 
-    # 1. Create or fetch the 3 series Collections on Hugging Face
     existing_cols = {c.title: c.slug for c in api.list_collections(owner=HF_NAMESPACE)}
     col_slugs = {}
     for v_key, (title, desc) in COLLECTIONS.items():
@@ -58,7 +69,6 @@ def main():
             col_slugs[v_key] = col.slug
             print(f"[COLLECTION] Created: {title}")
 
-    # 2. Create all 12 model repos, upload READMEs (and weights if available), and attach to Collections
     for t in TIERS:
         for v in VARIANTS:
             repo_name = get_repo_name(t, v)

@@ -41,7 +41,7 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
       <th style="padding: 10px; border: 1px solid #2a3f32;">Share</th>
       <th style="padding: 10px; border: 1px solid #2a3f32;">Tokens</th>
       <th style="padding: 10px; border: 1px solid #2a3f32;">Target Data Format &amp; Content</th>
-      <th style="padding: 10px; border: 1px solid #2a3f32;">Upgraded Seed Recipes</th>
+      <th style="padding: 10px; border: 1px solid #2a3f32;">Verified Seed Recipes</th>
     </tr>
   </thead>
   <tbody>
@@ -49,32 +49,42 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Modern Character RP &amp; Card Adherence</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">35%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">29.75M</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;">System-prompt character sheets, lorebook injections, theory-of-mind tracking, and multi-turn scenes</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">Gryphe/Sonnet3.5-Charcard-Roleplay</code>, <code style="color: #f48fb1;">PJMixers/grimulkan_theory-of-mind</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;">System-prompt character sheets, lorebook injections, persona tracking, and multi-turn scenes</td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">Gryphe/Sonnet3.5-Charcard-Roleplay</code>, <code style="color: #f48fb1;">anthracite-org/kalo-opus-instruct-22k-no-refusal</code>, <code style="color: #f48fb1;">anthracite-org/stheno-filtered-v1.1</code></td>
     </tr>
     <tr style="background-color: #121a15;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">De-Slopped Creative Fiction &amp; Prose</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">30%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">25.50M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">High-variance human and filtered narrative prose stripped of repetitive AI clichés</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">anthracite-org/stheno-filtered-v1.1</code>, <code style="color: #f48fb1;">euclaise/writingprompts</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">anthracite-org/stheno-filtered-v1.1</code>, <code style="color: #f48fb1;">euclaise/writingprompts</code>, <code style="color: #f48fb1;">HuggingFaceTB/smoltalk</code></td>
     </tr>
     <tr style="background-color: #151e19;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Worldbuilding, Plotting &amp; Co-Authoring</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">15%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">12.75M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Outlining, magic/tech system design, character backstories, and iterative scene rewriting</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">anthracite-org/kalo-opus-instruct-22k-no-refusal</code>, <code style="color: #f48fb1;">Nopm/Opus_WritingPrompts</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">teknium/OpenHermes-2.5</code>, <code style="color: #f48fb1;">allenai/tulu-3-sft-mixture</code>, <code style="color: #f48fb1;">HuggingFaceTB/smoltalk</code></td>
     </tr>
     <tr style="background-color: #121a15;">
       <td style="padding: 10px; border: 1px solid #2a3f32;"><b style="color: #ffffff;">Unfiltered Conflict &amp; Constraint Anchor</b></td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">20%</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">17.00M</td>
       <td style="padding: 10px; border: 1px solid #2a3f32;">Dramatic/villain perspectives without preachy disclaimers plus strict negative-constraint following</td>
-      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">NeverSleep/Lumimaid-v0.2-12B mixes</code>, <code style="color: #f48fb1;">argilla/ifeval-like-data</code></td>
+      <td style="padding: 10px; border: 1px solid #2a3f32;"><code style="color: #f48fb1;">argilla/ifeval-like-data</code>, <code style="color: #f48fb1;">mlabonne/orpo-dpo-mix-40k</code>, <code style="color: #f48fb1;">anthracite-org/kalo-opus-instruct-22k-no-refusal</code></td>
     </tr>
   </tbody>
 </table>
+
+<hr style="border: 0; border-top: 1px solid #26382d; margin: 22px 0;" />
+
+<h3 style="color: #f3c65f; margin-bottom: 8px;">Dataset Architecture &amp; Splits</h3>
+<ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 20px;">
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Parquet Schema:</b> Stores multi-turn Gemma 4 chat conversations (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">messages</code>), RGB JPEG-compressed images (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">images</code>, max 1024px @ Q85), and exact token counts (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">num_tokens</code>, including 256 visual tokens/image).</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Two-Level Interleaving:</b> Round-robin sampled across sources per bucket with a shuffle buffer, followed by a global cross-bucket shuffle (<code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">seed=42</code>) so every batch sees balanced domain and anchor ratios.</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Disjoint Pipeline Splits:</b> Partitioned into <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">train</code> (60M tokens for MoE/MTP training), <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">qat</code> (15M tokens for 4-bit QAT calibration), and <code style="background-color: #1c2922; color: #f3c65f; padding: 2px 6px; border-radius: 4px;">verify</code> (10M tokens for post-QAT verification).</li>
+  <li style="margin-bottom: 6px;"><b style="color: #ffffff;">Hygiene Filtering:</b> Automated regex filtering strips residual assistant refusals and repetitive AI clichés while preserving natural dialogue.</li>
+</ul>
 
 <hr style="border: 0; border-top: 1px solid #26382d; margin: 22px 0;" />
 
@@ -90,7 +100,7 @@ Multi-Source Interleaved Corpus (85M Tokens: 60M Train / 15M QAT / 10M Verify) |
 
 <h3 style="color: #f3c65f; margin-bottom: 8px;">Version Changelog</h3>
 <ul style="color: #e2e8e4; padding-left: 20px; margin-bottom: 0;">
-  <li><b style="color: #ffffff;"><code>v1.0</code> (Initial Release):</b> 85M-token batch-interleaved corpus (60M train / 15M QAT / 10M verification) packed at 16K context across 4 weighted buckets (80% character card RP, de-slopped prose, and worldbuilding; 20% unfiltered conflict &amp; constraint anchor).</li>
+  <li><b style="color: #ffffff;"><code>v1.0</code> (Initial Release):</b> 85M-token batch-interleaved corpus (60M train / 15M QAT / 10M verification) across 4 weighted buckets (80% character card RP, de-slopped prose, and worldbuilding; 20% unfiltered conflict &amp; constraint anchor).</li>
 </ul>
 
 </div>
