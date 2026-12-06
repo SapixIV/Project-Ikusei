@@ -1,8 +1,8 @@
 import argparse
+import datetime
 import io
 import json
 import math
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, snapshot_download
 from PIL import Image
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
@@ -30,21 +30,23 @@ TIER_UPCYCLED = {
     "sakura": ("Sakura", "Sakura-Upcycled-Gemma-4-114B-A39B", "Gemma-4-114B-A39B-QAT", 500.0),
 }
 
+PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
+
+
 def preflight_check(args) -> bool:
     failures = []
     _, upcycled_dir_name, _, min_vram_full = TIER_UPCYCLED[args.tier]
     upcycled_path = args.work_dir / upcycled_dir_name
 
-    # 1. Verify Stage 2 Upcycled checkpoint
-    if not upcycled_path.exists():
-        failures.append(f"Missing upcycled checkpoint: {upcycled_path} (run `upcycle_moe.py --tier {args.tier}` first)")
-    else:
-        if not (upcycled_path / "ikusei_moe_config.json").exists():
-            failures.append(f"Missing ikusei_moe_config.json in {upcycled_path}")
-        if not list(upcycled_path.glob("*.safetensors")):
-            failures.append(f"No .safetensors shards found in {upcycled_path}")
+    if not args.resume_from:
+        if not upcycled_path.exists():
+            failures.append(f"Missing upcycled checkpoint: {upcycled_path} (run `upcycle_moe.py --tier {args.tier}` first)")
+        else:
+            if not (upcycled_path / "ikusei_moe_config.json").exists():
+                failures.append(f"Missing ikusei_moe_config.json in {upcycled_path}")
+            if not list(upcycled_path.glob("*.safetensors")):
+                failures.append(f"No .safetensors shards found in {upcycled_path}")
 
-    # 2. Verify dataset availability (local folder or HF repo)
     ds_repo = VARIANT_DATASETS[args.variant]
     local_ds = args.data_dir / ds_repo.split("/")[-1] / "data"
     if local_ds.exists():
@@ -54,7 +56,6 @@ def preflight_check(args) -> bool:
     else:
         print(f"[INFO] Local dataset not at {local_ds}; will download {ds_repo} during setup.")
 
-    # 3. Verify GPU VRAM & required libraries for selected mode
     if not torch.cuda.is_available():
         failures.append("No CUDA GPU detected; training requires GPU acceleration.")
     else:
@@ -78,8 +79,8 @@ def preflight_check(args) -> bool:
         return False
     return True
 
+
 class IkuseiParquetStream(IterableDataset):
-    """Streams messages + JPEG bytes from Parquet shards and formats via Gemma 4 AutoProcessor."""
     def __init__(self, shard_paths: list[Path], processor, max_length: int):
         self.shard_paths = sorted(shard_paths)
         self.processor = processor
@@ -98,7 +99,6 @@ class IkuseiParquetStream(IterableDataset):
                         except Exception:
                             continue
 
-                    # Insert image placeholders into first user turn if images are attached
                     formatted_msgs = []
                     img_cursor = 0
                     for m in msgs:
@@ -108,7 +108,7 @@ class IkuseiParquetStream(IterableDataset):
                             formatted_msgs.append({"role": "user", "content": content_blocks})
                             img_cursor = len(pil_images)
                         else:
-                            formatted_msgs.append({"role": m["role"], "content": [{"type": "text", "text": m["content"]}]})
+                            formatted_msgs.append({"role": "user" if m["role"] == "user" else m["role"], "content": [{"type": "text", "text": m["content"]}]})
 
                     text = self.processor.apply_chat_template(formatted_msgs, tokenize=False, add_generation_prompt=False)
                     inputs = self.processor(
@@ -123,14 +123,13 @@ class IkuseiParquetStream(IterableDataset):
                     item["approx_tokens"] = int(min(n_tok, self.max_length))
                     yield item
 
+
 def compute_ikusei_loss(outputs, labels: torch.Tensor, moe_cfg: dict) -> tuple[torch.Tensor, dict]:
-    """Combines standard LM cross-entropy + router load-balancing/z-loss + Multi-Token Prediction (MTP) loss."""
     lm_loss = outputs.loss
     aux_loss = getattr(outputs, "aux_loss", None)
     if aux_loss is None:
         aux_loss = torch.tensor(0.0, device=lm_loss.device, dtype=lm_loss.dtype)
 
-    # Multi-Token Prediction auxiliary objective across future horizons (t+2, t+3)
     mtp_loss = torch.tensor(0.0, device=lm_loss.device, dtype=lm_loss.dtype)
     if hasattr(outputs, "logits") and outputs.logits is not None and moe_cfg.get("num_mtp_heads", 0) > 0:
         logits = outputs.logits
@@ -150,14 +149,14 @@ def compute_ikusei_loss(outputs, labels: torch.Tensor, moe_cfg: dict) -> tuple[t
     metrics = {"lm": lm_loss.item(), "aux": aux_loss.item(), "mtp": mtp_loss.item()}
     return total, metrics
 
+
 def configure_phase1_trainable(model: nn.Module):
-    """Phase 1 (0 -> 20M tokens): Freeze dense backbone & vision tower; train routed experts, router & MTP heads."""
     for name, param in model.named_parameters():
         is_moe_or_mtp = any(k in name for k in (".experts.", ".router.", "mtp_heads", "post_feedforward_layernorm_2"))
         param.requires_grad = is_moe_or_mtp
 
+
 def configure_phase2_trainable(model: nn.Module, mode: str):
-    """Phase 2 (20M -> 60M tokens): LoRA attention/shared in Kaggle mode; full differential LR in RunPod mode."""
     if mode == "kaggle":
         from peft import LoraConfig, get_peft_model
         lora_cfg = LoraConfig(
@@ -175,13 +174,13 @@ def configure_phase2_trainable(model: nn.Module, mode: str):
                 param.requires_grad = True
         return model
 
-    # Full-parameter unfreeze (RunPod H100 mode)
     for name, param in model.named_parameters():
         if "vision_tower" in name or "audio_tower" in name:
-            param.requires_grad = False  # Keep multimodal encoders stable
+            param.requires_grad = False
         else:
             param.requires_grad = True
     return model
+
 
 def build_optimizer(model: nn.Module, mode: str, expert_lr: float, backbone_lr: float):
     import bitsandbytes as bnb
@@ -202,17 +201,62 @@ def build_optimizer(model: nn.Module, mode: str, expert_lr: float, backbone_lr: 
         return bnb.optim.PagedAdamW8bit(param_groups, weight_decay=0.01)
     return torch.optim.AdamW(param_groups, weight_decay=0.01, fused=True)
 
-def save_rolling_checkpoint(model: nn.Module, processor, ckpt_root: Path, tag: str, keep_last: int = 2):
-    out = ckpt_root / f"ckpt-{tag}"
-    out.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(out)
-    processor.save_pretrained(out)
-    print(f"  [CKPT] Saved checkpoint: {out}")
 
-    existing = sorted(ckpt_root.glob("ckpt-*"), key=os.path.getmtime)
-    while len(existing) > keep_last:
-        oldest = existing.pop(0)
-        shutil.rmtree(oldest, ignore_errors=True)
+def overwrite_latest_checkpoint(
+    model: nn.Module,
+    processor,
+    latest_dir: Path,
+    moe_cfg: dict,
+    state: dict,
+    ckpt_repo: str | None = None,
+):
+    """Overwrites the single local latest checkpoint directory and overwrites the target HF repo."""
+    if latest_dir.exists():
+        shutil.rmtree(latest_dir, ignore_errors=True)
+    latest_dir.mkdir(parents=True, exist_ok=True)
+
+    model.save_pretrained(latest_dir)
+    processor.save_pretrained(latest_dir)
+    (latest_dir / "ikusei_moe_config.json").write_text(json.dumps(moe_cfg, indent=2), encoding="utf-8")
+
+    payload = {
+        **state,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    (latest_dir / "checkpoint_state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"\n  [CKPT OVERWRITE] Saved latest ({state['phase']} @ {state['tokens_in_phase']:,} tok) -> {latest_dir}")
+
+    if ckpt_repo:
+        try:
+            api = HfApi()
+            api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
+            api.upload_folder(
+                folder_path=str(latest_dir),
+                repo_id=ckpt_repo,
+                repo_type="model",
+                delete_patterns=["*"],
+                commit_message=f"Overwrite latest checkpoint: {state['phase']} ({state['tokens_in_phase']} tok)",
+            )
+            print(f"  [HF OVERWRITE] Updated {ckpt_repo} with latest checkpoint.")
+        except Exception as exc:
+            print(f"  [WARN] HF checkpoint overwrite failed: {exc}")
+
+
+def resolve_resume_checkpoint(resume_from: str, work_dir: Path) -> tuple[Path, dict]:
+    candidate = Path(resume_from)
+    if candidate.exists():
+        ckpt_dir = candidate
+    else:
+        ckpt_dir = work_dir / "latest_ckpt_resume"
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+        print(f"[RESUME] Downloading latest checkpoint from HF repo '{resume_from}'...")
+        snapshot_download(repo_id=resume_from, repo_type="model", local_dir=str(ckpt_dir))
+
+    state_file = ckpt_dir / "checkpoint_state.json"
+    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    return ckpt_dir, state
+
 
 def run_token_stage(
     model: nn.Module,
@@ -223,9 +267,14 @@ def run_token_stage(
     target_tokens: int,
     grad_accum: int,
     use_fp16: bool,
-    ckpt_root: Path,
+    latest_dir: Path,
     stage_name: str,
     processor,
+    ckpt_repo: str | None,
+    ckpt_every_tokens: int,
+    initial_tokens_in_phase: int = 0,
+    global_tokens_offset: int = 0,
+    merged_lora: bool = False,
 ):
     model.train()
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
@@ -233,15 +282,21 @@ def run_token_stage(
 
     processed_tokens = 0
     step = 0
-    next_ckpt_tokens = 15_000_000
+    next_ckpt_tokens = ((initial_tokens_in_phase // ckpt_every_tokens) + 1) * ckpt_every_tokens
     optimizer.zero_grad(set_to_none=True)
 
-    pbar = tqdm(total=target_tokens, desc=stage_name, unit="tok")
+    pbar = tqdm(total=target_tokens, initial=min(initial_tokens_in_phase, target_tokens), desc=stage_name, unit="tok")
     for batch in loader:
+        approx_tok = int(batch.pop("approx_tokens").sum().item())
+
+        # Fast-forward past tokens already trained in this phase before resuming
+        if initial_tokens_in_phase > 0 and processed_tokens + approx_tok <= initial_tokens_in_phase:
+            processed_tokens += approx_tok
+            continue
+
         if processed_tokens >= target_tokens:
             break
 
-        approx_tok = int(batch.pop("approx_tokens").sum().item())
         batch = {k: v.to("cuda", non_blocking=True) for k, v in batch.items()}
 
         with torch.amp.autocast("cuda", dtype=amp_dtype):
@@ -260,16 +315,33 @@ def run_token_stage(
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
 
-        processed_tokens += approx_tok
-        pbar.update(min(approx_tok, max(0, target_tokens - (processed_tokens - approx_tok))))
+        prev_tokens = processed_tokens
+        processed_tokens = min(target_tokens, processed_tokens + approx_tok)
+        if processed_tokens > initial_tokens_in_phase:
+            delta = processed_tokens - max(prev_tokens, initial_tokens_in_phase)
+            pbar.update(max(0, delta))
+
         if step % 25 == 0:
             pbar.set_postfix(lm=f"{metrics['lm']:.3f}", aux=f"{metrics['aux']:.3f}", mtp=f"{metrics['mtp']:.3f}")
 
-        if processed_tokens >= next_ckpt_tokens:
-            save_rolling_checkpoint(model, processor, ckpt_root, f"{stage_name}-{processed_tokens // 1_000_000}M")
-            next_ckpt_tokens += 15_000_000
+        if processed_tokens >= next_ckpt_tokens or processed_tokens >= target_tokens:
+            overwrite_latest_checkpoint(
+                model=model,
+                processor=processor,
+                latest_dir=latest_dir,
+                moe_cfg=moe_cfg,
+                state={
+                    "phase": stage_name,
+                    "tokens_in_phase": processed_tokens,
+                    "global_tokens": global_tokens_offset + processed_tokens,
+                    "merged_lora": merged_lora,
+                },
+                ckpt_repo=ckpt_repo,
+            )
+            next_ckpt_tokens += ckpt_every_tokens
 
     pbar.close()
+
 
 @torch.no_grad()
 def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, target_tokens: int, use_fp16: bool):
@@ -293,6 +365,7 @@ def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, t
     ppl = math.exp(min(avg_lm, 20.0))
     print(f"\n[VERIFY SUMMARY] Avg LM Loss: {avg_lm:.4f} | Perplexity: {ppl:.2f} | Avg MTP Loss: {total_mtp / max(1, batches):.4f}")
 
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tier", choices=TIER_UPCYCLED.keys(), required=True)
@@ -301,6 +374,9 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
     parser.add_argument("--data-dir", type=Path, default=Path("../Datasets"))
     parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID to resume from")
+    parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with the single latest checkpoint")
+    parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest checkpoint every N tokens")
     args = parser.parse_args()
 
     if not preflight_check(args):
@@ -308,11 +384,18 @@ def main():
 
     tier_name, upcycled_dir_name, arch_suffix, _ = TIER_UPCYCLED[args.tier]
     upcycled_path = args.work_dir / upcycled_dir_name
-    moe_cfg = json.loads((upcycled_path / "ikusei_moe_config.json").read_text(encoding="utf-8"))
     final_name = f"{tier_name}-{args.variant.upper() if args.variant == 'maia' else args.variant.capitalize()}-{arch_suffix}"
-    ckpt_root = args.work_dir / f"runs_{final_name}"
+    latest_dir = args.work_dir / f"latest_ckpt_{final_name}"
 
-    # Resolve dataset Parquet shards
+    resume_dir = None
+    resume_state = {}
+    if args.resume_from:
+        resume_dir, resume_state = resolve_resume_checkpoint(args.resume_from, args.work_dir)
+        print(f"[RESUME] State: {resume_state}")
+
+    cfg_source = resume_dir if (resume_dir and (resume_dir / "ikusei_moe_config.json").exists()) else upcycled_path
+    moe_cfg = json.loads((cfg_source / "ikusei_moe_config.json").read_text(encoding="utf-8"))
+
     ds_repo = VARIANT_DATASETS[args.variant]
     local_ds = args.data_dir / ds_repo.split("/")[-1] / "data"
     if not local_ds.exists():
@@ -324,10 +407,11 @@ def main():
     dtype = torch.float16 if use_fp16 else torch.bfloat16
     max_seq = 4096 if args.mode == "kaggle" else 16384
 
-    print(f"\nLoading upcycled model: {upcycled_path} (dtype={dtype}, max_seq={max_seq})")
-    processor = AutoProcessor.from_pretrained(str(upcycled_path))
+    load_path = resume_dir or upcycled_path
+    print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq})")
+    processor = AutoProcessor.from_pretrained(str(load_path))
     model = AutoModelForCausalLM.from_pretrained(
-        str(upcycled_path),
+        str(load_path),
         torch_dtype=dtype,
         device_map="auto" if args.mode == "kaggle" else None,
     )
@@ -341,48 +425,111 @@ def main():
     qat_loader = DataLoader(qat_ds, batch_size=1)
     verify_loader = DataLoader(verify_ds, batch_size=1)
 
-    # --- Phase 1: Router, 32 Routed Experts & MTP Warmup (20M tokens) ---
-    print("\n=== Phase 1: Router & Expert Warmup (20M Tokens) ===")
-    configure_phase1_trainable(model)
-    opt1 = build_optimizer(model, args.mode, expert_lr=1.5e-4, backbone_lr=0.0)
-    sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
-    run_token_stage(model, train_loader, opt1, sched1, moe_cfg, 20_000_000, args.grad_accum, use_fp16, ckpt_root, "phase1", processor)
-    del opt1, sched1
-    torch.cuda.empty_cache()
+    res_phase = resume_state.get("phase", "")
+    res_rank = PHASE_ORDER.get(res_phase, 0)
+    res_tokens = int(resume_state.get("tokens_in_phase", 0))
+    already_merged = bool(resume_state.get("merged_lora", False))
 
-    # --- Phase 2: Full Unfreeze / LoRA Attention Adaptation (40M tokens) ---
-    print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode}) ===")
-    model = configure_phase2_trainable(model, args.mode)
-    opt2 = build_optimizer(model, args.mode, expert_lr=5e-5, backbone_lr=1e-5)
-    sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
-    run_token_stage(model, train_loader, opt2, sched2, moe_cfg, 40_000_000, args.grad_accum, use_fp16, ckpt_root, "phase2", processor)
-    del opt2, sched2
-    torch.cuda.empty_cache()
+    # --- Phase 1: 20M tokens ---
+    if res_rank <= 1:
+        p1_start = res_tokens if res_rank == 1 else 0
+        if p1_start < 20_000_000:
+            print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
+            configure_phase1_trainable(model)
+            opt1 = build_optimizer(model, args.mode, expert_lr=1.5e-4, backbone_lr=0.0)
+            sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
+            run_token_stage(
+                model=model,
+                loader=train_loader,
+                optimizer=opt1,
+                scheduler=sched1,
+                moe_cfg=moe_cfg,
+                target_tokens=20_000_000,
+                grad_accum=args.grad_accum,
+                use_fp16=use_fp16,
+                latest_dir=latest_dir,
+                stage_name="phase1",
+                processor=processor,
+                ckpt_repo=args.ckpt_repo,
+                ckpt_every_tokens=args.ckpt_every_tokens,
+                initial_tokens_in_phase=p1_start,
+                global_tokens_offset=0,
+                merged_lora=False,
+            )
+            del opt1, sched1
+            torch.cuda.empty_cache()
 
-    if args.mode == "kaggle" and hasattr(model, "merge_and_unload"):
+    # --- Phase 2: 40M tokens ---
+    if res_rank <= 2:
+        p2_start = res_tokens if res_rank == 2 else 0
+        if p2_start < 40_000_000:
+            print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
+            model = configure_phase2_trainable(model, args.mode)
+            opt2 = build_optimizer(model, args.mode, expert_lr=5e-5, backbone_lr=1e-5)
+            sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
+            run_token_stage(
+                model=model,
+                loader=train_loader,
+                optimizer=opt2,
+                scheduler=sched2,
+                moe_cfg=moe_cfg,
+                target_tokens=40_000_000,
+                grad_accum=args.grad_accum,
+                use_fp16=use_fp16,
+                latest_dir=latest_dir,
+                stage_name="phase2",
+                processor=processor,
+                ckpt_repo=args.ckpt_repo,
+                ckpt_every_tokens=args.ckpt_every_tokens,
+                initial_tokens_in_phase=p2_start,
+                global_tokens_offset=20_000_000,
+                merged_lora=False,
+            )
+            del opt2, sched2
+            torch.cuda.empty_cache()
+
+    if args.mode == "kaggle" and not already_merged and hasattr(model, "merge_and_unload"):
         print("[MERGE] Folding Phase 2 LoRA adapters into base weights before 4-bit QAT...")
         model = model.merge_and_unload()
+        already_merged = True
 
-    # --- Phase 3: 4-Bit Quantization-Aware Training (15M tokens) ---
-    print("\n=== Phase 3: 4-Bit Quantization-Aware Training (15M Tokens) ===")
-    from torchao.quantization.prototype.qat import Int4WeightOnlyQATQuantizer
-    qat_quantizer = Int4WeightOnlyQATQuantizer(groupsize=128)
-    model = qat_quantizer.prepare(model)
-    for name, p in model.named_parameters():
-        if "vision_tower" in name or "audio_tower" in name:
-            p.requires_grad = False
-        elif args.mode == "kaggle":
-            p.requires_grad = any(k in name for k in (".experts.", ".router.", "mtp_heads"))
-        else:
-            p.requires_grad = True
+    # --- Phase 3: 4-Bit QAT (15M tokens) ---
+    if res_rank <= 3:
+        q_start = res_tokens if res_rank == 3 else 0
+        print(f"\n=== Phase 3: 4-Bit Quantization-Aware Training (15M Tokens | start={q_start:,}) ===")
+        from torchao.quantization.prototype.qat import Int4WeightOnlyQATQuantizer
+        qat_quantizer = Int4WeightOnlyQATQuantizer(groupsize=128)
+        model = qat_quantizer.prepare(model)
+        for name, p in model.named_parameters():
+            if "vision_tower" in name or "audio_tower" in name:
+                p.requires_grad = False
+            elif args.mode == "kaggle":
+                p.requires_grad = any(k in name for k in (".experts.", ".router.", "mtp_heads"))
+            else:
+                p.requires_grad = True
 
+        opt3 = build_optimizer(model, args.mode, expert_lr=5e-6, backbone_lr=2e-6)
+        sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
+        run_token_stage(
+            model=model,
+            loader=qat_loader,
+            optimizer=opt3,
+            scheduler=sched3,
+            moe_cfg=moe_cfg,
+            target_tokens=15_000_000,
+            grad_accum=args.grad_accum,
+            use_fp16=use_fp16,
+            latest_dir=latest_dir,
+            stage_name="qat",
+            processor=processor,
+            ckpt_repo=args.ckpt_repo,
+            ckpt_every_tokens=args.ckpt_every_tokens,
+            initial_tokens_in_phase=q_start,
+            global_tokens_offset=60_000_000,
+            merged_lora=already_merged,
+        )
+        model = qat_quantizer.convert(model)
 
-    opt3 = build_optimizer(model, args.mode, expert_lr=5e-6, backbone_lr=2e-6)
-    sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
-    run_token_stage(model, qat_loader, opt3, sched3, moe_cfg, 15_000_000, args.grad_accum, use_fp16, ckpt_root, "qat", processor)
-    model = qat_quantizer.convert(model)
-
-    # --- Phase 4: Disjoint Verification Pass (10M tokens) ---
     run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16)
 
     final_out = args.work_dir / final_name
@@ -391,6 +538,6 @@ def main():
     processor.save_pretrained(final_out)
     print(f"\n[COMPLETE] Final QAT-calibrated model saved to: {final_out}")
 
+
 if __name__ == "__main__":
     main()
-
