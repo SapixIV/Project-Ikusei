@@ -368,8 +368,14 @@ def main():
     from torchao.quantization.prototype.qat import Int4WeightOnlyQATQuantizer
     qat_quantizer = Int4WeightOnlyQATQuantizer(groupsize=128)
     model = qat_quantizer.prepare(model)
-    for p in model.parameters():
-        p.requires_grad = "vision_tower" not in str(type(p))
+    for name, p in model.named_parameters():
+        if "vision_tower" in name or "audio_tower" in name:
+            p.requires_grad = False
+        elif args.mode == "kaggle":
+            p.requires_grad = any(k in name for k in (".experts.", ".router.", "mtp_heads"))
+        else:
+            p.requires_grad = True
+
 
     opt3 = build_optimizer(model, args.mode, expert_lr=5e-6, backbone_lr=2e-6)
     sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
