@@ -87,7 +87,6 @@ def preflight_check(
     spec = specs[tier]
     failures = []
 
-    # 1. Disk space check
     work_dir.mkdir(parents=True, exist_ok=True)
     free_gb = shutil.disk_usage(work_dir).free / (1024**3)
     if free_gb < spec["min_disk_gb"]:
@@ -96,7 +95,6 @@ def preflight_check(
             f"need >= {spec['min_disk_gb']} GB for {spec['name']}."
         )
 
-    # 2. Hugging Face auth & org check
     try:
         user_info = api.whoami()
         orgs = {o["name"] for o in user_info.get("orgs", [])}
@@ -107,7 +105,6 @@ def preflight_check(
     except Exception as exc:
         failures.append(f"Hugging Face auth check failed (run `hf auth login`): {exc}")
 
-    # 3. Only check upstream base access, Heretic CLI, and GPU VRAM if we actually need to run Heretic
     if need_build:
         try:
             api.model_info(repo_id=spec["base_repo"])
@@ -117,8 +114,17 @@ def preflight_check(
                 f"(accept Gemma 4 terms on HF first): {str(exc).splitlines()[0]}"
             )
 
-        if shutil.which("heretic") is None:
-            failures.append("`heretic` CLI not found in PATH (install via `pip install heretic-llm`).")
+        has_heretic_cli = shutil.which("heretic") is not None
+        has_heretic_mod = False
+        if not has_heretic_cli:
+            probe = subprocess.run(
+                [sys.executable, "-c", "import heretic.main"],
+                capture_output=True,
+                text=True,
+            )
+            has_heretic_mod = probe.returncode == 0
+        if not has_heretic_cli and not has_heretic_mod:
+            failures.append("`heretic` CLI/module not found (install via `pip install heretic-llm`).")
 
         try:
             import torch
@@ -223,12 +229,10 @@ def prepare_heretic_base(
     heretic_repo = spec["heretic_repo"]
     local_dir = work_dir / heretic_repo.split("/")[-1]
 
-    # Fast path 1: Already cached locally
     if local_checkpoint_ready(local_dir):
         print(f"[SKIP] Found valid local Heretic checkpoint at: {local_dir}")
         return local_dir
 
-    # Fast path 2: Already exists on Hugging Face -> pull it down
     if remote_repo_ready(api, heretic_repo):
         if not preflight_check(api, tier, work_dir, need_build=False, hf_org=hf_org, tier_specs=specs):
             sys.exit(1)
@@ -236,18 +240,17 @@ def prepare_heretic_base(
         snapshot_download(repo_id=heretic_repo, local_dir=str(local_dir))
         return local_dir
 
-    # Full build path: Preflight -> Heretic ablation -> Provenance card -> Upload
     if not preflight_check(api, tier, work_dir, need_build=True, hf_org=hf_org, tier_specs=specs):
         sys.exit(1)
 
     print(f"\n=== Stage 1: Running Heretic Ablation on {spec['base_repo']} ===")
     local_dir.mkdir(parents=True, exist_ok=True)
 
-cmd = [
-    "heretic",
-    "--model", spec["base_repo"],
-]
-subprocess.run(cmd, cwd=str(local_dir), check=True)
+    if shutil.which("heretic") is not None:
+        cmd = ["heretic", "--model", spec["base_repo"]]
+    else:
+        cmd = [sys.executable, "-m", "heretic.main", "--model", spec["base_repo"]]
+    subprocess.run(cmd, cwd=str(local_dir), check=True)
 
     write_heretic_card(local_dir, spec, tier, hf_org=hf_org)
     print(f"\n=== Uploading {heretic_repo} to Hugging Face ===")

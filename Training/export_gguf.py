@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+
 def preflight_check(model_dir: Path, llamacpp_dir: Path) -> bool:
     failures = []
     if not model_dir.exists():
@@ -24,10 +25,10 @@ def preflight_check(model_dir: Path, llamacpp_dir: Path) -> bool:
             f"(build llama.cpp first: `cmake -B build && cmake --build build --target llama-quantize llama-cli -j`)"
         )
 
-    if model_dir.exists():
-        free_gb = shutil.disk_usage(model_dir.parent).free / (1024**3)
-        if free_gb < 35.0:
-            failures.append(f"Low disk space ({free_gb:.1f} GB free); need >= 35 GB scratch space for temporary F16 GGUF.")
+    space_anchor = model_dir.parent if model_dir.parent.exists() else Path(".")
+    free_gb = shutil.disk_usage(space_anchor).free / (1024**3)
+    if free_gb < 35.0:
+        failures.append(f"Low disk space ({free_gb:.1f} GB free); need >= 35 GB scratch space for temporary F16 GGUF.")
 
     if failures:
         print("=" * 72)
@@ -37,6 +38,7 @@ def preflight_check(model_dir: Path, llamacpp_dir: Path) -> bool:
         print("=" * 72)
         return False
     return True
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -89,6 +91,7 @@ def main():
         )
 
     print(f"\n[DONE] Ready-to-distribute GGUF saved to: {out_q4}")
+
 
 if __name__ == "__main__":
     main()

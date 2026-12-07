@@ -289,7 +289,6 @@ def run_token_stage(
     for batch in loader:
         approx_tok = int(batch.pop("approx_tokens").sum().item())
 
-        # Fast-forward past tokens already trained in this phase before resuming
         if initial_tokens_in_phase > 0 and processed_tokens + approx_tok <= initial_tokens_in_phase:
             processed_tokens += approx_tok
             continue
@@ -373,6 +372,7 @@ def main():
     parser.add_argument("--mode", choices=["kaggle", "full"], default="kaggle")
     parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
     parser.add_argument("--data-dir", type=Path, default=Path("../Datasets"))
+    parser.add_argument("--llamacpp-dir", type=Path, default=Path.home() / "Fork" / "llama.cpp", help="Optional path to llama.cpp checkout")
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID to resume from")
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with the single latest checkpoint")
@@ -430,7 +430,6 @@ def main():
     res_tokens = int(resume_state.get("tokens_in_phase", 0))
     already_merged = bool(resume_state.get("merged_lora", False))
 
-    # --- Phase 1: 20M tokens ---
     if res_rank <= 1:
         p1_start = res_tokens if res_rank == 1 else 0
         if p1_start < 20_000_000:
@@ -459,7 +458,6 @@ def main():
             del opt1, sched1
             torch.cuda.empty_cache()
 
-    # --- Phase 2: 40M tokens ---
     if res_rank <= 2:
         p2_start = res_tokens if res_rank == 2 else 0
         if p2_start < 40_000_000:
@@ -493,7 +491,6 @@ def main():
         model = model.merge_and_unload()
         already_merged = True
 
-    # --- Phase 3: 4-Bit QAT (15M tokens) ---
     if res_rank <= 3:
         q_start = res_tokens if res_rank == 3 else 0
         print(f"\n=== Phase 3: 4-Bit Quantization-Aware Training (15M Tokens | start={q_start:,}) ===")
