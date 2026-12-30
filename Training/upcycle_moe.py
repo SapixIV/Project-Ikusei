@@ -199,6 +199,7 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
     text_cfg["top_k_experts"] = spec["num_experts_per_tok"]
     text_cfg["num_experts_per_tok"] = spec["num_experts_per_tok"]
     text_cfg["expert_intermediate_size"] = spec["expert_intermediate"]
+    text_cfg["moe_intermediate_size"] = spec["expert_intermediate"]
     if isinstance(hf_cfg.get("text_config"), dict):
         hf_cfg["text_config"] = text_cfg
     (out_dir / "config.json").write_text(json.dumps(hf_cfg, indent=2), encoding="utf-8")
@@ -227,6 +228,24 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
         bytes_in_shard += t.numel() * t.element_size()
         if bytes_in_shard >= max_shard_bytes:
             flush_shard()
+
+    pending_experts: dict[str, dict[str, list[torch.Tensor]]] = {}
+
+    def maybe_flush_layer_experts(layer_prefix: str) -> None:
+        bucket = pending_experts.get(layer_prefix)
+        if not bucket:
+            return
+        if {"gate_proj", "up_proj", "down_proj"}.issubset(bucket.keys()):
+            gate_stack = torch.stack(bucket["gate_proj"], dim=0)
+            up_stack = torch.stack(bucket["up_proj"], dim=0)
+            gate_up = torch.cat([gate_stack, up_stack], dim=1).contiguous()
+            down_stack = torch.stack(
+                [d.t() for d in bucket["down_proj"]], dim=0
+            ).contiguous()
+
+            add_tensor(f"{layer_prefix}.experts.gate_up_proj", gate_up)
+            add_tensor(f"{layer_prefix}.experts.down_proj", down_stack)
+            del pending_experts[layer_prefix]
 
     embed_weight = None
 
@@ -261,6 +280,7 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
             ):
                 proj_name = key.split(".mlp.")[-1]
                 layer_prefix = key.split(".mlp.")[0]
+                proj_key = proj_name.removesuffix(".weight")
 
                 is_down = proj_name.startswith("down_proj")
                 expert_slices = slice_and_perturb_experts(
@@ -270,10 +290,10 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
                     is_down,
                     gen,
                 )
-                for e_idx, e_tensor in enumerate(expert_slices):
-                    add_tensor(
-                        f"{layer_prefix}.experts.{e_idx}.{proj_name}", e_tensor
-                    )
+
+                bucket = pending_experts.setdefault(layer_prefix, {})
+                bucket[proj_key] = expert_slices
+                maybe_flush_layer_experts(layer_prefix)
 
                 if proj_name == "gate_proj.weight":
                     router_w = (
@@ -296,6 +316,13 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
                         f"{layer_prefix}.router.per_expert_scale",
                         torch.ones(spec["num_routed_experts"], dtype=tensor.dtype),
                     )
+
+    if pending_experts:
+        incomplete = sorted(pending_experts.keys())
+        print(
+            f"[WARN] Incomplete MLP projection sets for layers: {incomplete}",
+            file=sys.stderr,
+        )
 
     ref_dtype = embed_weight.dtype if embed_weight is not None else torch.bfloat16
     for h_idx in range(spec["num_mtp_heads"]):
