@@ -3,6 +3,7 @@ import datetime
 import io
 import json
 import math
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -11,11 +12,12 @@ import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from PIL import Image
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
 from transformers import (
+    AutoImageProcessor,
     AutoModelForCausalLM,
     AutoProcessor,
     AutoTokenizer,
@@ -33,6 +35,13 @@ TIER_UPCYCLED = {
     "naegi": ("Naegi", "Naegi-Upcycled-Gemma-4-21B-A6B-PLE", "Gemma-4-21B-A6B-PLE-QAT", 95.0),
     "jumoku": ("Jumoku", "Jumoku-Upcycled-Gemma-4-46B-A15B", "Gemma-4-46B-A15B-QAT", 210.0),
     "sakura": ("Sakura", "Sakura-Upcycled-Gemma-4-114B-A39B", "Gemma-4-114B-A39B-QAT", 500.0),
+}
+
+BASE_REPO_BY_TIER = {
+    "tane": "google/gemma-4-E2B-it",
+    "naegi": "google/gemma-4-E4B-it",
+    "jumoku": "google/gemma-4-12B-it",
+    "sakura": "google/gemma-4-31B-it",
 }
 
 PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
@@ -65,22 +74,105 @@ def sync_accelerator(backend: str):
         torch.cuda.empty_cache()
 
 
-def load_processor_safe(load_path: Path):
-    """Loads AutoProcessor when supported, falling back cleanly for Gemma 4 E2B repos without preprocessor_config.json."""
+def _build_image_processor(load_path: Path, proc_cfg: dict, tier: str | None):
+    img_cfg = proc_cfg.get("image_processor") if isinstance(proc_cfg, dict) else None
+    for candidate in (load_path, load_path / "preprocessor_config.json"):
+        if candidate.is_file():
+            try:
+                return AutoImageProcessor.from_pretrained(str(load_path))
+            except Exception:
+                pass
+    if isinstance(img_cfg, dict) and img_cfg:
+        try:
+            return AutoImageProcessor.from_dict(img_cfg)
+        except Exception:
+            pass
+    try:
+        from transformers.models.gemma4.image_processing_gemma4 import Gemma4ImageProcessor
+        kwargs = {k: v for k, v in (img_cfg or {}).items() if k != "image_processor_type"}
+        return Gemma4ImageProcessor(**kwargs)
+    except Exception:
+        pass
+    base_repo = BASE_REPO_BY_TIER.get(tier or "")
+    if base_repo:
+        try:
+            downloaded = hf_hub_download(repo_id=base_repo, filename="processor_config.json")
+            base_cfg = json.loads(Path(downloaded).read_text(encoding="utf-8"))
+            base_img = base_cfg.get("image_processor")
+            if isinstance(base_img, dict):
+                return AutoImageProcessor.from_dict(base_img)
+        except Exception:
+            pass
+    return None
+
+
+def _build_audio_processor(load_path: Path, proc_cfg: dict, tier: str | None):
+    audio_cfg = proc_cfg.get("audio_processor") if isinstance(proc_cfg, dict) else None
+    for mod_name, cls_name in (
+        ("transformers.models.gemma4.processing_gemma4", "Gemma4AudioProcessor"),
+        ("transformers.models.gemma4.audio_processing_gemma4", "Gemma4AudioProcessor"),
+        ("transformers", "AutoFeatureExtractor"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if cls is None:
+                continue
+            if cls_name == "AutoFeatureExtractor":
+                if isinstance(audio_cfg, dict) and audio_cfg:
+                    return cls.from_dict(audio_cfg)
+            else:
+                kwargs = {k: v for k, v in (audio_cfg or {}).items() if k != "processor_type"}
+                return cls(**kwargs)
+        except Exception:
+            continue
+    base_repo = BASE_REPO_BY_TIER.get(tier or "")
+    if base_repo:
+        try:
+            downloaded = hf_hub_download(repo_id=base_repo, filename="processor_config.json")
+            base_cfg = json.loads(Path(downloaded).read_text(encoding="utf-8"))
+            base_audio = base_cfg.get("audio_processor")
+            if isinstance(base_audio, dict):
+                from transformers import AutoFeatureExtractor
+                return AutoFeatureExtractor.from_dict(base_audio)
+        except Exception:
+            pass
+    return None
+
+
+def load_processor_safe(load_path: Path, tier: str | None = None):
+    """Loads AutoProcessor when supported, assembling multimodal Gemma4Processor components on fallback."""
     try:
         return AutoProcessor.from_pretrained(str(load_path))
     except OSError as exc:
         tokenizer = AutoTokenizer.from_pretrained(str(load_path))
+        proc_cfg_path = load_path / "processor_config.json"
+        proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
+
+        image_processor = _build_image_processor(load_path, proc_cfg, tier)
+        audio_processor = _build_audio_processor(load_path, proc_cfg, tier)
+
         try:
             from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
-            proc_cfg_path = load_path / "processor_config.json"
-            proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
             kwargs = {"tokenizer": tokenizer}
+            if image_processor is not None:
+                kwargs["image_processor"] = image_processor
+            if audio_processor is not None:
+                kwargs["audio_processor"] = audio_processor
             if "chat_template" in proc_cfg:
                 kwargs["chat_template"] = proc_cfg["chat_template"]
-            return Gemma4Processor(**kwargs)
-        except Exception:
-            print(f"[WARN] AutoProcessor unavailable ({exc}); using AutoTokenizer fallback.")
+            processor = Gemma4Processor(**kwargs)
+            print(
+                f"[PROC] Built Gemma4Processor fallback "
+                f"(image_processor={type(image_processor).__name__ if image_processor else None}, "
+                f"audio_processor={type(audio_processor).__name__ if audio_processor else None})"
+            )
+            return processor
+        except Exception as proc_exc:
+            print(
+                f"[WARN] AutoProcessor unavailable ({exc}); Gemma4Processor fallback failed ({proc_exc}). "
+                f"Using AutoTokenizer (text-only)."
+            )
             return tokenizer
 
 
@@ -92,6 +184,21 @@ def save_processor_safe(processor, out_dir: Path):
         tok = getattr(processor, "tokenizer", processor)
         if hasattr(tok, "save_pretrained"):
             tok.save_pretrained(out_dir)
+
+
+def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
+    if backend not in ("cuda", "rocm") or not torch.cuda.is_available():
+        return None
+    env_cap = os.environ.get("IKUSEI_GPU_MAX_MEM_GIB")
+    max_mem = {}
+    for i in range(torch.cuda.device_count()):
+        if env_cap:
+            max_mem[i] = f"{float(env_cap):.1f}GiB"
+        else:
+            total_gib = torch.cuda.get_device_properties(i).total_memory / (1024**3)
+            usable_gib = max(4.0, total_gib - reserve_gib)
+            max_mem[i] = f"{usable_gib:.1f}GiB"
+    return max_mem
 
 
 def preflight_check(args) -> bool:
@@ -147,6 +254,43 @@ def preflight_check(args) -> bool:
     return True
 
 
+def _decode_images(raw_images) -> list[Image.Image]:
+    if not raw_images:
+        return []
+    decoded = []
+    for item in raw_images:
+        if isinstance(item, Image.Image):
+            decoded.append(item.convert("RGB"))
+        elif isinstance(item, dict) and item.get("bytes"):
+            try:
+                decoded.append(Image.open(io.BytesIO(item["bytes"])).convert("RGB"))
+            except Exception:
+                continue
+        elif isinstance(item, (bytes, bytearray)):
+            try:
+                decoded.append(Image.open(io.BytesIO(item)).convert("RGB"))
+            except Exception:
+                continue
+    return decoded
+
+
+def _decode_audio(raw_audio) -> list:
+    if not raw_audio:
+        return []
+    decoded = []
+    for item in raw_audio:
+        if item is None:
+            continue
+        if isinstance(item, dict):
+            if item.get("array") is not None:
+                decoded.append(item["array"])
+            elif item.get("bytes"):
+                decoded.append(item["bytes"])
+        else:
+            decoded.append(item)
+    return decoded
+
+
 class IkuseiParquetStream(IterableDataset):
     def __init__(self, shard_paths: list[Path], processor, max_length: int):
         self.shard_paths = sorted(shard_paths)
@@ -155,33 +299,50 @@ class IkuseiParquetStream(IterableDataset):
 
     def __iter__(self):
         has_vision = hasattr(self.processor, "image_processor") and self.processor.image_processor is not None
+        has_audio = (
+            (hasattr(self.processor, "audio_processor") and self.processor.audio_processor is not None)
+            or (hasattr(self.processor, "feature_extractor") and self.processor.feature_extractor is not None)
+        )
+
         for path in self.shard_paths:
             pf = pq.ParquetFile(path)
-            for batch in pf.iter_batches(batch_size=32, columns=["messages", "images", "num_tokens"]):
+            schema_names = set(pf.schema_arrow.names)
+            cols = [c for c in ("messages", "images", "audio", "num_tokens") if c in schema_names]
+
+            for batch in pf.iter_batches(batch_size=32, columns=cols):
                 data = batch.to_pydict()
-                for msgs, img_bytes_list, n_tok in zip(data["messages"], data["images"], data["num_tokens"]):
-                    pil_images = []
-                    if has_vision:
-                        for b in img_bytes_list:
-                            try:
-                                pil_images.append(Image.open(io.BytesIO(b)).convert("RGB"))
-                            except Exception:
-                                continue
+                messages_col = data.get("messages", [])
+                images_col = data.get("images", [[]] * len(messages_col))
+                audio_col = data.get("audio", [[]] * len(messages_col))
+                tokens_col = data.get("num_tokens", [self.max_length] * len(messages_col))
+
+                for msgs, raw_imgs, raw_aud, n_tok in zip(messages_col, images_col, audio_col, tokens_col):
+                    pil_images = _decode_images(raw_imgs) if has_vision else []
+                    audio_items = _decode_audio(raw_aud) if has_audio else []
 
                     formatted_msgs = []
                     img_cursor = 0
+                    aud_cursor = 0
                     for m in msgs:
-                        if has_vision and m["role"] == "user" and img_cursor < len(pil_images):
-                            content_blocks = [{"type": "image"} for _ in range(len(pil_images) - img_cursor)]
-                            content_blocks.append({"type": "text", "text": m["content"]})
-                            formatted_msgs.append({"role": "user", "content": content_blocks})
-                            img_cursor = len(pil_images)
+                        blocks = []
+                        if m["role"] == "user":
+                            if pil_images and img_cursor < len(pil_images):
+                                blocks.extend({"type": "image"} for _ in range(len(pil_images) - img_cursor))
+                                img_cursor = len(pil_images)
+                            if audio_items and aud_cursor < len(audio_items):
+                                blocks.extend({"type": "audio"} for _ in range(len(audio_items) - aud_cursor))
+                                aud_cursor = len(audio_items)
+                        if blocks:
+                            blocks.append({"type": "text", "text": m["content"]})
+                            formatted_msgs.append({"role": m["role"], "content": blocks})
                         else:
-                            formatted_msgs.append({"role": "user" if m["role"] == "user" else m["role"], "content": m["content"]})
+                            formatted_msgs.append({"role": m["role"], "content": m["content"]})
 
                     if hasattr(self.processor, "apply_chat_template"):
                         try:
-                            text = self.processor.apply_chat_template(formatted_msgs, tokenize=False, add_generation_prompt=False)
+                            text = self.processor.apply_chat_template(
+                                formatted_msgs, tokenize=False, add_generation_prompt=False
+                            )
                         except Exception:
                             text = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
                     else:
@@ -193,10 +354,19 @@ class IkuseiParquetStream(IterableDataset):
                         "truncation": True,
                         "max_length": self.max_length,
                     }
-                    if has_vision and pil_images:
+                    if pil_images:
                         proc_kwargs["images"] = pil_images
+                    if audio_items:
+                        proc_kwargs["audio"] = audio_items
 
-                    inputs = self.processor(**proc_kwargs)
+                    try:
+                        inputs = self.processor(**proc_kwargs)
+                    except TypeError:
+                        proc_kwargs.pop("audio", None)
+                        if not has_vision:
+                            proc_kwargs.pop("images", None)
+                        inputs = self.processor(**proc_kwargs)
+
                     item = {k: v.squeeze(0) for k, v in inputs.items()}
                     item["labels"] = item["input_ids"].clone()
                     item["approx_tokens"] = int(min(n_tok, self.max_length))
@@ -235,14 +405,17 @@ def configure_phase1_trainable(model: nn.Module):
         param.requires_grad = is_moe_or_mtp
 
 
-def configure_phase2_trainable(model: nn.Module, mode: str):
+def configure_phase2_trainable(model: nn.Module, mode: str, train_modal_towers: bool = False):
     if mode == "kaggle":
         from peft import LoraConfig, get_peft_model
+        exclude = [".*experts.*", ".*router.*"]
+        if not train_modal_towers:
+            exclude.extend([".*vision.*", ".*audio.*"])
         lora_cfg = LoraConfig(
             r=32,
             lora_alpha=64,
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-            exclude_modules=[".*experts.*", ".*router.*", ".*vision.*", ".*audio.*"],
+            exclude_modules=exclude,
             lora_dropout=0.05,
             bias="none",
             task_type="CAUSAL_LM",
@@ -254,7 +427,7 @@ def configure_phase2_trainable(model: nn.Module, mode: str):
         return model
 
     for name, param in model.named_parameters():
-        if "vision_tower" in name or "audio_tower" in name:
+        if not train_modal_towers and ("vision_tower" in name or "audio_tower" in name):
             param.requires_grad = False
         else:
             param.requires_grad = True
@@ -475,6 +648,9 @@ def main():
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with the single latest checkpoint")
     parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest checkpoint every N tokens")
     parser.add_argument("--accelerator", choices=["auto", "cuda", "rocm", "xla", "cpu"], default="auto")
+    parser.add_argument("--max-seq-len", type=int, default=None, help="Override sequence length cap (default: 2048 on kaggle, 16384 on full)")
+    parser.add_argument("--require-multimodal", action="store_true", help="Fail if image_processor is unavailable after processor loading")
+    parser.add_argument("--train-modal-towers", action="store_true", help="Allow vision_tower/audio_tower adaptation during Phase 2 and QAT")
     args = parser.parse_args()
 
     if not preflight_check(args):
@@ -504,18 +680,28 @@ def main():
 
     use_fp16 = (args.mode == "kaggle" and backend in ("cuda", "rocm"))
     dtype = torch.float16 if use_fp16 else torch.bfloat16
-    max_seq = 4096 if args.mode == "kaggle" else 16384
+    default_max_seq = 2048 if args.mode == "kaggle" else 16384
+    max_seq = args.max_seq_len or default_max_seq
 
     load_path = resume_dir or upcycled_path
     print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq})")
-    processor = load_processor_safe(load_path)
+    processor = load_processor_safe(load_path, tier=args.tier)
+    has_img_proc = hasattr(processor, "image_processor") and processor.image_processor is not None
+    if args.require_multimodal and not has_img_proc:
+        print("[ERROR] --require-multimodal set, but no image_processor is available on the loaded processor.", file=sys.stderr)
+        sys.exit(1)
+
+    use_device_map = args.mode == "kaggle" and backend in ("cuda", "rocm")
+    max_memory = build_max_memory(backend) if use_device_map else None
     model = AutoModelForCausalLM.from_pretrained(
         str(load_path),
-        torch_dtype=dtype,
-        device_map="auto" if (args.mode == "kaggle" and backend in ("cuda", "rocm")) else None,
+        dtype=dtype,
+        device_map="auto" if use_device_map else None,
+        max_memory=max_memory,
     )
     if backend == "xla":
         model = model.to(device)
+    model.config.use_cache = False
     model.gradient_checkpointing_enable()
 
     train_ds = IkuseiParquetStream(list(local_ds.glob("train-*.parquet")), processor, max_seq)
@@ -565,7 +751,7 @@ def main():
         p2_start = res_tokens if res_rank == 2 else 0
         if p2_start < 40_000_000:
             print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
-            model = configure_phase2_trainable(model, args.mode)
+            model = configure_phase2_trainable(model, args.mode, train_modal_towers=args.train_modal_towers)
             opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
             run_token_stage(
@@ -603,7 +789,7 @@ def main():
         qat_quantizer = Int4WeightOnlyQATQuantizer(groupsize=128)
         model = qat_quantizer.prepare(model)
         for name, p in model.named_parameters():
-            if "vision_tower" in name or "audio_tower" in name:
+            if not args.train_modal_towers and ("vision_tower" in name or "audio_tower" in name):
                 p.requires_grad = False
             elif args.mode == "kaggle":
                 p.requires_grad = any(k in name for k in (".experts.", ".router.", "mtp_heads"))
