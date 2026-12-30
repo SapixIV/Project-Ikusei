@@ -66,8 +66,10 @@ class ProcessorBundle:
     tokenizer: object
     image_processor: object | None = None
     audio_processor: object | None = None
+    video_processor: object | None = None
     supports_images: bool = False
     supports_audio: bool = False
+    supports_video: bool = False
 
     def apply_chat_template(self, messages, tokenize: bool = False, add_generation_prompt: bool = False):
         target = self.processor if hasattr(self.processor, "apply_chat_template") else self.tokenizer
@@ -82,6 +84,8 @@ class ProcessorBundle:
             kwargs.pop("images", None)
         if not self.supports_audio:
             kwargs.pop("audio", None)
+        if not self.supports_video:
+            kwargs.pop("videos", None)
         return self.processor(*args, **kwargs)
 
 
@@ -199,7 +203,52 @@ def _build_audio_processor(load_path: Path, proc_cfg: dict, tier: str | None):
     return None
 
 
-def _try_assemble_gemma4_processor(tokenizer, image_processor, audio_processor, proc_cfg: dict):
+def _build_video_processor(load_path: Path, proc_cfg: dict, tier: str | None):
+    vid_cfg = proc_cfg.get("video_processor") if isinstance(proc_cfg, dict) else None
+    for cls_name in ("AutoVideoProcessor", "BaseVideoProcessor"):
+        try:
+            mod = __import__("transformers", fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if cls is not None and isinstance(vid_cfg, dict) and vid_cfg and hasattr(cls, "from_dict"):
+                return cls.from_dict(vid_cfg)
+        except Exception:
+            pass
+    for mod_name, cls_name in (
+        ("transformers.models.gemma4.video_processing_gemma4", "Gemma4VideoProcessor"),
+        ("transformers.models.gemma4.processing_gemma4", "Gemma4VideoProcessor"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if cls is not None:
+                kwargs = {k: v for k, v in (vid_cfg or {}).items() if k != "video_processor_type"}
+                return cls(**kwargs)
+        except Exception:
+            continue
+    base_repo = BASE_REPO_BY_TIER.get(tier or "")
+    if base_repo:
+        try:
+            downloaded = hf_hub_download(repo_id=base_repo, filename="processor_config.json")
+            base_cfg = json.loads(Path(downloaded).read_text(encoding="utf-8"))
+            base_vid = base_cfg.get("video_processor")
+            if isinstance(base_vid, dict):
+                mod = __import__("transformers.models.gemma4.video_processing_gemma4", fromlist=["Gemma4VideoProcessor"])
+                cls = getattr(mod, "Gemma4VideoProcessor", None)
+                if cls is not None:
+                    kwargs = {k: v for k, v in base_vid.items() if k != "video_processor_type"}
+                    return cls(**kwargs)
+        except Exception:
+            pass
+    return None
+
+
+def _try_assemble_gemma4_processor(
+    tokenizer,
+    image_processor,
+    audio_processor,
+    video_processor,
+    proc_cfg: dict,
+):
     try:
         from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
     except Exception:
@@ -209,14 +258,14 @@ def _try_assemble_gemma4_processor(tokenizer, image_processor, audio_processor, 
     params = sig.parameters
     kwargs = {}
 
-    if "tokenizer" in params:
+    if "tokenizer" in params and tokenizer is not None:
         kwargs["tokenizer"] = tokenizer
     if "image_processor" in params and image_processor is not None:
         kwargs["image_processor"] = image_processor
-    if "audio_processor" in params and audio_processor is not None:
-        kwargs["audio_processor"] = audio_processor
     if "feature_extractor" in params and audio_processor is not None:
         kwargs["feature_extractor"] = audio_processor
+    if "video_processor" in params and video_processor is not None:
+        kwargs["video_processor"] = video_processor
     if "chat_template" in params and "chat_template" in proc_cfg:
         kwargs["chat_template"] = proc_cfg["chat_template"]
 
@@ -244,6 +293,7 @@ def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool 
 
     image_processor = _build_image_processor(load_path, proc_cfg, tier)
     audio_processor = _build_audio_processor(load_path, proc_cfg, tier)
+    video_processor = _build_video_processor(load_path, proc_cfg, tier)
 
     try:
         auto_proc = AutoProcessor.from_pretrained(str(load_path))
@@ -253,43 +303,54 @@ def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool 
             or getattr(auto_proc, "feature_extractor", None)
             or audio_processor
         )
+        vid_p = getattr(auto_proc, "video_processor", None) or video_processor
         return ProcessorBundle(
             processor=auto_proc,
             tokenizer=getattr(auto_proc, "tokenizer", tokenizer),
             image_processor=img_p,
             audio_processor=aud_p,
+            video_processor=vid_p,
             supports_images=img_p is not None,
             supports_audio=aud_p is not None,
+            supports_video=vid_p is not None,
         )
     except Exception as exc:
-        assembled = _try_assemble_gemma4_processor(tokenizer, image_processor, audio_processor, proc_cfg)
+        assembled = _try_assemble_gemma4_processor(
+            tokenizer, image_processor, audio_processor, video_processor, proc_cfg
+        )
         if assembled is not None:
             if is_main:
                 print(
                     f"[PROC] Assembled Gemma4Processor "
-                    f"(images={image_processor is not None}, audio={audio_processor is not None})"
+                    f"(images={image_processor is not None}, audio={audio_processor is not None}, "
+                    f"video={video_processor is not None})"
                 )
             return ProcessorBundle(
                 processor=assembled,
                 tokenizer=tokenizer,
                 image_processor=image_processor,
                 audio_processor=audio_processor,
+                video_processor=video_processor,
                 supports_images=image_processor is not None,
                 supports_audio=audio_processor is not None,
+                supports_video=video_processor is not None,
             )
 
         if is_main:
             print(
                 f"[WARN] AutoProcessor unavailable for E2B/E4B checkpoint ({exc}); "
-                f"using tokenizer bundle (images={image_processor is not None}, audio={audio_processor is not None})."
+                f"using tokenizer bundle (images={image_processor is not None}, "
+                f"audio={audio_processor is not None}, video={video_processor is not None})."
             )
         return ProcessorBundle(
             processor=tokenizer,
             tokenizer=tokenizer,
             image_processor=image_processor,
             audio_processor=audio_processor,
+            video_processor=video_processor,
             supports_images=False,
             supports_audio=False,
+            supports_video=False,
         )
 
 
