@@ -233,7 +233,7 @@ def run_preflight(args) -> bool:
     print("\n" + "-" * 78)
     print(
         f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | "
-        f"Accel={accel} | FSDP={args.fsdp} | StartStage={args.stage}"
+        f"Accel={accel} | FSDP={args.fsdp} | CPUOffload={args.fsdp_cpu_offload} | StartStage={args.stage}"
     )
     print(f"Work Dir: {args.work_dir} ({free_gb:.1f} GB free)")
     print(f"Data Dir: {args.data_dir}")
@@ -282,6 +282,7 @@ def main():
         choices=["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"],
         default="FULL_SHARD",
     )
+    parser.add_argument("--fsdp-cpu-offload", action="store_true", help="Pass --fsdp-cpu-offload to Stage 3 FSDP")
     parser.add_argument("--shutdown-on-export", action="store_true", help="Shut down session only after export/upload succeeds")
     parser.add_argument("--shutdown-grace-sec", type=int, default=10)
     args = parser.parse_args()
@@ -349,6 +350,8 @@ def main():
                 train_args.extend(["--ckpt-repo", args.ckpt_repo])
             if use_fsdp_launch:
                 train_args.extend(["--fsdp", "--fsdp-sharding-strategy", args.fsdp_sharding_strategy])
+                if args.fsdp_cpu_offload:
+                    train_args.append("--fsdp-cpu-offload")
                 cmd3 = [
                     "torchrun",
                     "--standalone",

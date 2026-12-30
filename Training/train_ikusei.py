@@ -83,6 +83,24 @@ def _log_mem_breadcrumb(stage: str, rank: int, is_main: bool = True):
         print(f"[MEM r{rank}] {stage}: MemAvailable={mem_str}", flush=True)
 
 
+def _release_memory(device: torch.device | None = None):
+    gc.collect()
+    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _unwrap_fsdp_to_cpu_state(model: nn.Module, is_main: bool) -> tuple[nn.Module, dict | None]:
+    if not isinstance(model, FSDP):
+        return model, None
+    save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+    with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+        sd = model.state_dict() if is_main else None
+        base = model.module
+    return base, sd
+
+
 @dataclass
 class ProcessorBundle:
     processor: object
@@ -485,6 +503,7 @@ def _broadcast_missing_tensors_from_owner(
 
     _log_mem_breadcrumb(f"missing-tensor-sync start ({len(union_meta)} meta keys)", rank, is_main=is_main)
 
+    use_cuda_stage = dist.get_backend() == "nccl" and torch.cuda.is_available()
     for name in union_meta:
         is_param = name in named_params
         obj = named_params[name] if is_param else named_buffers[name]
@@ -516,10 +535,16 @@ def _broadcast_missing_tensors_from_owner(
         if rank != src_rank:
             t_cpu = torch.empty(shape, dtype=torch_dtype, device="cpu")
 
-        stage = t_cpu.to(device=torch.cuda.current_device(), non_blocking=False)
-        dist.broadcast(stage, src=src_rank)
-        if rank != src_rank:
+        if use_cuda_stage:
+            stage = t_cpu.to(device=torch.cuda.current_device(), non_blocking=False)
+            dist.broadcast(stage, src=src_rank)
             final_t = stage.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
+            del stage
+        else:
+            dist.broadcast(t_cpu, src=src_rank)
+            final_t = t_cpu.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
+
+        if rank != src_rank:
             parts = name.split(".")
             mod = model
             for p in parts[:-1]:
@@ -528,7 +553,7 @@ def _broadcast_missing_tensors_from_owner(
                 mod._parameters[parts[-1]] = nn.Parameter(final_t, requires_grad=obj.requires_grad)
             else:
                 mod._buffers[parts[-1]] = final_t
-        del stage, t_cpu
+        del t_cpu
         gc.collect()
 
     _log_mem_breadcrumb("missing-tensor-sync complete", rank, is_main=is_main)
@@ -617,7 +642,7 @@ def load_model_from_shards_streamed(
                 flush=True,
             )
         del model
-        gc.collect()
+        _release_memory(device)
         if dist.is_initialized():
             dist.barrier()
         model = AutoModelForCausalLM.from_pretrained(
@@ -708,9 +733,7 @@ def wrap_fsdp(
         sync_module_states=(sync_module_states or has_meta),
         limit_all_gathers=True,
     )
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    _release_memory(device)
     return wrapped
 
 
@@ -972,6 +995,8 @@ def save_model_checkpoint(model: nn.Module, out_dir: Path, use_fsdp: bool, is_ma
             if is_main:
                 base = model.module if hasattr(model, "module") else model
                 base.save_pretrained(out_dir, state_dict=state_dict)
+            del state_dict
+        gc.collect()
         if dist.is_initialized():
             dist.barrier()
         return
@@ -1260,6 +1285,7 @@ def main():
         if dist.is_initialized():
             dist.barrier()
         local_ds = args.data_dir / ds_repo.split("/")[-1] / "data"
+    _release_memory(device)
 
     use_fp16 = (args.mode == "kaggle" and backend in ("cuda", "rocm"))
     dtype = torch.float16 if use_fp16 else torch.bfloat16
@@ -1293,7 +1319,7 @@ def main():
         if force_offload:
             effective_cpu_offload = True
         dist.barrier()
-        gc.collect()
+        _release_memory(device)
     else:
         model = AutoModelForCausalLM.from_pretrained(
             str(load_path),
@@ -1361,13 +1387,15 @@ def main():
             )
             del opt1, sched1
             if use_fsdp and isinstance(model, FSDP):
-                with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
-                    sd = model.state_dict()
-                    base = model.module
+                base, sd = _unwrap_fsdp_to_cpu_state(model, is_main=is_main)
+                del model
+                _release_memory(device)
                 model = base
-                if is_main:
+                if is_main and sd is not None:
                     model.load_state_dict(sd)
+                del sd
                 sync_module_states_fsdp = True
+                _release_memory(device)
             sync_accelerator(backend)
 
     if res_rank <= 2:
@@ -1411,13 +1439,15 @@ def main():
             )
             del opt2, sched2
             if use_fsdp and isinstance(model, FSDP):
-                with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
-                    sd = model.state_dict()
-                    base = model.module
+                base, sd = _unwrap_fsdp_to_cpu_state(model, is_main=is_main)
+                del model
+                _release_memory(device)
                 model = base
-                if is_main:
+                if is_main and sd is not None:
                     model.load_state_dict(sd)
+                del sd
                 sync_module_states_fsdp = True
+                _release_memory(device)
             sync_accelerator(backend)
 
     if args.mode == "kaggle" and not already_merged and hasattr(model, "merge_and_unload"):
@@ -1425,6 +1455,7 @@ def main():
             print("[MERGE] Folding Phase 2 LoRA adapters into base weights before 4-bit QAT...")
         model = model.merge_and_unload()
         already_merged = True
+        _release_memory(device)
 
     if res_rank <= 3:
         q_start = res_tokens if res_rank == 3 else 0
@@ -1474,14 +1505,18 @@ def main():
             use_fsdp=use_fsdp,
             is_main=is_main,
         )
+        del opt3, sched3
+        _release_memory(device)
         if use_fsdp and isinstance(model, FSDP):
-            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
-                sd = model.state_dict()
-                base = model.module
+            base, sd = _unwrap_fsdp_to_cpu_state(model, is_main=is_main)
+            del model
+            _release_memory(device)
             model = base
-            if is_main:
+            if is_main and sd is not None:
                 model.load_state_dict(sd)
+            del sd
             use_fsdp = False
+            _release_memory(device)
         model = qat_quantizer.convert(model)
 
     run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16, backend=backend, device=device, is_main=is_main)
