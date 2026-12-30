@@ -92,6 +92,14 @@ def resolve_accelerator(requested: str) -> str:
     return "cpu"
 
 
+def get_gpu_count() -> int:
+    try:
+        import torch
+        return torch.cuda.device_count() if torch.cuda.is_available() else 0
+    except Exception:
+        return 0
+
+
 def trigger_shutdown(grace_sec: int = 10):
     sys.stdout.flush()
     sys.stderr.flush()
@@ -184,7 +192,7 @@ def run_preflight(args) -> bool:
 
     accel = resolve_accelerator(args.accelerator)
     required_pkgs = ["torch", "transformers", "safetensors", "huggingface_hub", "pyarrow", "PIL", "peft", "torchao"]
-    if accel in ("cuda", "rocm") and args.mode == "kaggle":
+    if accel in ("cuda", "rocm") and args.mode == "kaggle" and not args.fsdp:
         required_pkgs.append("bitsandbytes")
     if accel == "xla":
         required_pkgs.append("torch_xla")
@@ -193,6 +201,11 @@ def run_preflight(args) -> bool:
             __import__(pkg)
         except ImportError:
             failures.append(f"Missing Python dependency: `{pkg}`")
+
+    if args.fsdp and accel not in ("cuda", "rocm"):
+        warnings.append(f"--fsdp requested with accelerator='{accel}'; FSDP launch is only applied on cuda/rocm.")
+    if args.fsdp and get_gpu_count() < 2:
+        warnings.append("--fsdp requested with fewer than 2 GPUs; falling back to single-process execution.")
 
     # 4. Stage-specific prerequisites
     upcycled_dir = args.work_dir / tier_cfg["upcycled_dir"]
@@ -218,7 +231,10 @@ def run_preflight(args) -> bool:
         )
 
     print("\n" + "-" * 78)
-    print(f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | Accel={accel} | StartStage={args.stage}")
+    print(
+        f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | "
+        f"Accel={accel} | FSDP={args.fsdp} | StartStage={args.stage}"
+    )
     print(f"Work Dir: {args.work_dir} ({free_gb:.1f} GB free)")
     print(f"Data Dir: {args.data_dir}")
     print(f"llama.cpp Dir: {args.llamacpp_dir} (repo: {args.llamacpp_repo})")
@@ -260,6 +276,12 @@ def main():
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with latest Stage 3 checkpoint")
     parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest Stage 3 checkpoint every N tokens")
     parser.add_argument("--accelerator", choices=["auto", "cuda", "rocm", "xla", "cpu"], default="auto")
+    parser.add_argument("--fsdp", action="store_true", help="Enable PyTorch FSDP across multi-GPU CUDA/ROCm in Stage 3")
+    parser.add_argument(
+        "--fsdp-sharding-strategy",
+        choices=["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"],
+        default="FULL_SHARD",
+    )
     parser.add_argument("--shutdown-on-export", action="store_true", help="Shut down session only after export/upload succeeds")
     parser.add_argument("--shutdown-grace-sec", type=int, default=10)
     args = parser.parse_args()
@@ -278,6 +300,8 @@ def main():
     final_model_dir = args.work_dir / final_name
     upcycled_dir = args.work_dir / tier_cfg["upcycled_dir"]
     accel = resolve_accelerator(args.accelerator)
+    gpu_count = get_gpu_count()
+    use_fsdp_launch = args.fsdp and accel in ("cuda", "rocm") and gpu_count >= 2
 
     # Stage 1: Heretic base preparation
     if args.stage <= 1 and not has_safetensors(final_model_dir):
@@ -308,8 +332,7 @@ def main():
         if has_safetensors(final_model_dir):
             print(f"\n[SKIP] Stage 3 output already exists at: {final_model_dir}")
         else:
-            cmd3 = [
-                sys.executable,
+            train_args = [
                 str(SCRIPTS_DIR / "train_ikusei.py"),
                 "--tier", args.tier,
                 "--variant", args.variant,
@@ -321,9 +344,19 @@ def main():
                 "--ckpt-every-tokens", str(args.ckpt_every_tokens),
             ]
             if args.resume_from:
-                cmd3.extend(["--resume-from", args.resume_from])
+                train_args.extend(["--resume-from", args.resume_from])
             if args.ckpt_repo:
-                cmd3.extend(["--ckpt-repo", args.ckpt_repo])
+                train_args.extend(["--ckpt-repo", args.ckpt_repo])
+            if use_fsdp_launch:
+                train_args.extend(["--fsdp", "--fsdp-sharding-strategy", args.fsdp_sharding_strategy])
+                cmd3 = [
+                    "torchrun",
+                    "--standalone",
+                    f"--nproc_per_node={gpu_count}",
+                    *train_args,
+                ]
+            else:
+                cmd3 = [sys.executable, *train_args]
             run_step("STAGE 3/5: MoE Training, 4-Bit QAT & Verification", cmd3)
 
         if has_safetensors(final_model_dir) and upcycled_dir.exists():

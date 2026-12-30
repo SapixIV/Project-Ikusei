@@ -10,10 +10,19 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from PIL import Image
+from torch.distributed.fsdp import (
+    FullStateDictConfig,
+    FullyShardedDataParallel as FSDP,
+    MixedPrecision,
+    ShardingStrategy,
+    StateDictType,
+)
+from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
 from transformers import (
@@ -45,6 +54,26 @@ BASE_REPO_BY_TIER = {
 }
 
 PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
+
+
+def init_dist_if_needed(backend: str) -> tuple[int, int, int, torch.device, bool]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    if backend in ("cuda", "rocm") and torch.cuda.is_available():
+        if world_size > 1:
+            if not dist.is_initialized():
+                dist.init_process_group(backend="nccl")
+            torch.cuda.set_device(local_rank)
+            return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}"), True
+        return 0, 0, 1, torch.device("cuda"), False
+
+    if backend == "xla":
+        import torch_xla.core.xla_model as xm
+        return xm.get_ordinal(), xm.get_ordinal(), xm.xrt_world_size(), xm.xla_device(), False
+
+    return 0, 0, 1, torch.device("cpu"), False
 
 
 def resolve_device(accelerator: str) -> tuple[str, torch.device]:
@@ -140,8 +169,7 @@ def _build_audio_processor(load_path: Path, proc_cfg: dict, tier: str | None):
     return None
 
 
-def load_processor_safe(load_path: Path, tier: str | None = None):
-    """Loads AutoProcessor when supported, assembling multimodal Gemma4Processor components on fallback."""
+def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool = True):
     try:
         return AutoProcessor.from_pretrained(str(load_path))
     except OSError as exc:
@@ -162,17 +190,19 @@ def load_processor_safe(load_path: Path, tier: str | None = None):
             if "chat_template" in proc_cfg:
                 kwargs["chat_template"] = proc_cfg["chat_template"]
             processor = Gemma4Processor(**kwargs)
-            print(
-                f"[PROC] Built Gemma4Processor fallback "
-                f"(image_processor={type(image_processor).__name__ if image_processor else None}, "
-                f"audio_processor={type(audio_processor).__name__ if audio_processor else None})"
-            )
+            if is_main:
+                print(
+                    f"[PROC] Built Gemma4Processor fallback "
+                    f"(image_processor={type(image_processor).__name__ if image_processor else None}, "
+                    f"audio_processor={type(audio_processor).__name__ if audio_processor else None})"
+                )
             return processor
         except Exception as proc_exc:
-            print(
-                f"[WARN] AutoProcessor unavailable ({exc}); Gemma4Processor fallback failed ({proc_exc}). "
-                f"Using AutoTokenizer (text-only)."
-            )
+            if is_main:
+                print(
+                    f"[WARN] AutoProcessor unavailable ({exc}); Gemma4Processor fallback failed ({proc_exc}). "
+                    f"Using AutoTokenizer (text-only)."
+                )
             return tokenizer
 
 
@@ -201,7 +231,30 @@ def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
     return max_mem
 
 
-def preflight_check(args) -> bool:
+def wrap_fsdp(model: nn.Module, strategy_name: str, use_fp16: bool, device: torch.device) -> FSDP:
+    strategy_map = {
+        "FULL_SHARD": ShardingStrategy.FULL_SHARD,
+        "SHARD_GRAD_OP": ShardingStrategy.SHARD_GRAD_OP,
+        "HYBRID_SHARD": ShardingStrategy.HYBRID_SHARD,
+    }
+    param_dtype = torch.float16 if use_fp16 else torch.bfloat16
+    mp_policy = MixedPrecision(
+        param_dtype=param_dtype,
+        reduce_dtype=param_dtype,
+        buffer_dtype=param_dtype,
+    )
+    return FSDP(
+        model,
+        sharding_strategy=strategy_map[strategy_name],
+        mixed_precision=mp_policy,
+        device_id=device,
+        use_orig_params=True,
+        sync_module_states=True,
+        limit_all_gathers=True,
+    )
+
+
+def preflight_check(args, is_main: bool = True) -> bool:
     failures = []
     _, upcycled_dir_name, _, min_vram_full = TIER_UPCYCLED[args.tier]
     upcycled_path = args.work_dir / upcycled_dir_name
@@ -221,7 +274,7 @@ def preflight_check(args) -> bool:
         for split in ("train", "qat", "verify"):
             if not list(local_ds.glob(f"{split}-*.parquet")):
                 failures.append(f"Missing {split}-*.parquet shards in {local_ds}")
-    else:
+    elif is_main:
         print(f"[INFO] Local dataset not at {local_ds}; will download {ds_repo} during setup.")
 
     backend, _ = resolve_device(args.accelerator)
@@ -234,7 +287,7 @@ def preflight_check(args) -> bool:
             failures.append(f"Insufficient VRAM for tier='{args.tier}' mode='{args.mode}': {total_vram:.1f} GB detected, need >= {req_vram:.1f} GB.")
 
     pkgs = ["peft", "torchao"]
-    if backend in ("cuda", "rocm") and args.mode == "kaggle":
+    if backend in ("cuda", "rocm") and args.mode == "kaggle" and not args.fsdp:
         pkgs.append("bitsandbytes")
     if backend == "xla":
         pkgs.append("torch_xla")
@@ -244,14 +297,13 @@ def preflight_check(args) -> bool:
         except ImportError:
             failures.append(f"Missing required Python package: `{pkg}` (install via `pip install {pkg}`).")
 
-    if failures:
+    if failures and is_main:
         print("=" * 72)
         print(f"TRAINING PREFLIGHT FAILED ({len(failures)} issue(s)) — Halting:")
         for f in failures:
             print("  - " + f)
         print("=" * 72)
-        return False
-    return True
+    return len(failures) == 0
 
 
 def _decode_images(raw_images) -> list[Image.Image]:
@@ -292,8 +344,9 @@ def _decode_audio(raw_audio) -> list:
 
 
 class IkuseiParquetStream(IterableDataset):
-    def __init__(self, shard_paths: list[Path], processor, max_length: int):
-        self.shard_paths = sorted(shard_paths)
+    def __init__(self, shard_paths: list[Path], processor, max_length: int, rank: int = 0, world_size: int = 1):
+        ordered = sorted(shard_paths)
+        self.shard_paths = ordered[rank::world_size] if world_size > 1 and len(ordered) >= world_size else ordered
         self.processor = processor
         self.max_length = max_length
 
@@ -434,7 +487,7 @@ def configure_phase2_trainable(model: nn.Module, mode: str, train_modal_towers: 
     return model
 
 
-def build_optimizer(model: nn.Module, mode: str, backend: str, expert_lr: float, backbone_lr: float):
+def build_optimizer(model: nn.Module, mode: str, backend: str, expert_lr: float, backbone_lr: float, use_fsdp: bool = False):
     expert_params, backbone_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -448,10 +501,26 @@ def build_optimizer(model: nn.Module, mode: str, backend: str, expert_lr: float,
         {"params": expert_params, "lr": expert_lr},
         {"params": backbone_params, "lr": backbone_lr},
     ]
-    if mode == "kaggle" and backend in ("cuda", "rocm"):
+    if mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp:
         import bitsandbytes as bnb
         return bnb.optim.PagedAdamW8bit(param_groups, weight_decay=0.01)
-    return torch.optim.AdamW(param_groups, weight_decay=0.01, fused=(backend in ("cuda", "rocm")))
+    return torch.optim.AdamW(param_groups, weight_decay=0.01, fused=(backend in ("cuda", "rocm") and not use_fsdp))
+
+
+def save_model_checkpoint(model: nn.Module, out_dir: Path, use_fsdp: bool, is_main: bool):
+    if use_fsdp:
+        save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+            state_dict = model.state_dict()
+            if is_main:
+                base = model.module if hasattr(model, "module") else model
+                base.save_pretrained(out_dir, state_dict=state_dict)
+        if dist.is_initialized():
+            dist.barrier()
+        return
+
+    if is_main:
+        model.save_pretrained(out_dir)
 
 
 def overwrite_latest_checkpoint(
@@ -461,49 +530,61 @@ def overwrite_latest_checkpoint(
     moe_cfg: dict,
     state: dict,
     ckpt_repo: str | None = None,
+    use_fsdp: bool = False,
+    is_main: bool = True,
 ):
-    """Overwrites the single local latest checkpoint directory and overwrites the target HF repo."""
-    if latest_dir.exists():
-        shutil.rmtree(latest_dir, ignore_errors=True)
-    latest_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        if latest_dir.exists():
+            shutil.rmtree(latest_dir, ignore_errors=True)
+        latest_dir.mkdir(parents=True, exist_ok=True)
+    if use_fsdp and dist.is_initialized():
+        dist.barrier()
 
-    model.save_pretrained(latest_dir)
-    save_processor_safe(processor, latest_dir)
-    (latest_dir / "ikusei_moe_config.json").write_text(json.dumps(moe_cfg, indent=2), encoding="utf-8")
+    save_model_checkpoint(model, latest_dir, use_fsdp=use_fsdp, is_main=is_main)
 
-    payload = {
-        **state,
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
-    (latest_dir / "checkpoint_state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"\n  [CKPT OVERWRITE] Saved latest ({state['phase']} @ {state['tokens_in_phase']:,} tok) -> {latest_dir}")
+    if is_main:
+        save_processor_safe(processor, latest_dir)
+        (latest_dir / "ikusei_moe_config.json").write_text(json.dumps(moe_cfg, indent=2), encoding="utf-8")
 
-    if ckpt_repo:
-        try:
-            api = HfApi()
-            api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
-            api.upload_folder(
-                folder_path=str(latest_dir),
-                repo_id=ckpt_repo,
-                repo_type="model",
-                delete_patterns=["*"],
-                commit_message=f"Overwrite latest checkpoint: {state['phase']} ({state['tokens_in_phase']} tok)",
-            )
-            print(f"  [HF OVERWRITE] Updated {ckpt_repo} with latest checkpoint.")
-        except Exception as exc:
-            print(f"  [WARN] HF checkpoint overwrite failed: {exc}")
+        payload = {
+            **state,
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        (latest_dir / "checkpoint_state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"\n  [CKPT OVERWRITE] Saved latest ({state['phase']} @ {state['tokens_in_phase']:,} tok) -> {latest_dir}")
+
+        if ckpt_repo:
+            try:
+                api = HfApi()
+                api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
+                api.upload_folder(
+                    folder_path=str(latest_dir),
+                    repo_id=ckpt_repo,
+                    repo_type="model",
+                    delete_patterns=["*"],
+                    commit_message=f"Overwrite latest checkpoint: {state['phase']} ({state['tokens_in_phase']} tok)",
+                )
+                print(f"  [HF OVERWRITE] Updated {ckpt_repo} with latest checkpoint.")
+            except Exception as exc:
+                print(f"  [WARN] HF checkpoint overwrite failed: {exc}")
+
+    if use_fsdp and dist.is_initialized():
+        dist.barrier()
 
 
-def resolve_resume_checkpoint(resume_from: str, work_dir: Path) -> tuple[Path, dict]:
+def resolve_resume_checkpoint(resume_from: str, work_dir: Path, is_main: bool = True) -> tuple[Path, dict]:
     candidate = Path(resume_from)
     if candidate.exists():
         ckpt_dir = candidate
     else:
         ckpt_dir = work_dir / "latest_ckpt_resume"
-        if ckpt_dir.exists():
-            shutil.rmtree(ckpt_dir, ignore_errors=True)
-        print(f"[RESUME] Downloading latest checkpoint from HF repo '{resume_from}'...")
-        snapshot_download(repo_id=resume_from, repo_type="model", local_dir=str(ckpt_dir))
+        if is_main:
+            if ckpt_dir.exists():
+                shutil.rmtree(ckpt_dir, ignore_errors=True)
+            print(f"[RESUME] Downloading latest checkpoint from HF repo '{resume_from}'...")
+            snapshot_download(repo_id=resume_from, repo_type="model", local_dir=str(ckpt_dir))
+        if dist.is_initialized():
+            dist.barrier()
 
     state_file = ckpt_dir / "checkpoint_state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
@@ -529,11 +610,16 @@ def run_token_stage(
     merged_lora: bool = False,
     backend: str = "cuda",
     device: torch.device | None = None,
+    use_fsdp: bool = False,
+    is_main: bool = True,
 ):
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.train()
     use_cuda_amp = backend in ("cuda", "rocm")
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_fp16 and use_cuda_amp))
+    if use_fsdp and use_fp16:
+        scaler = ShardedGradScaler(enabled=True)
+    else:
+        scaler = torch.amp.GradScaler("cuda", enabled=(use_fp16 and use_cuda_amp and not use_fsdp))
     amp_dtype = torch.float16 if use_fp16 else torch.bfloat16
 
     processed_tokens = 0
@@ -541,7 +627,13 @@ def run_token_stage(
     next_ckpt_tokens = ((initial_tokens_in_phase // ckpt_every_tokens) + 1) * ckpt_every_tokens
     optimizer.zero_grad(set_to_none=True)
 
-    pbar = tqdm(total=target_tokens, initial=min(initial_tokens_in_phase, target_tokens), desc=stage_name, unit="tok")
+    pbar = tqdm(
+        total=target_tokens,
+        initial=min(initial_tokens_in_phase, target_tokens),
+        desc=stage_name,
+        unit="tok",
+        disable=not is_main,
+    )
     for batch in loader:
         approx_tok = int(batch.pop("approx_tokens").sum().item())
 
@@ -563,17 +655,23 @@ def run_token_stage(
             loss, metrics = compute_ikusei_loss(outputs, batch["labels"], moe_cfg)
             loss = loss / grad_accum
 
-        (scaler.scale(loss) if use_cuda_amp else loss).backward()
+        (scaler.scale(loss) if (use_cuda_amp and use_fp16) else loss).backward()
         step += 1
 
         if step % grad_accum == 0:
-            if use_cuda_amp:
+            if use_cuda_amp and use_fp16:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                if use_fsdp:
+                    model.clip_grad_norm_(1.0)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                if use_fsdp:
+                    model.clip_grad_norm_(1.0)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 if backend == "xla":
                     import torch_xla.core.xla_model as xm
@@ -587,7 +685,7 @@ def run_token_stage(
             delta = processed_tokens - max(prev_tokens, initial_tokens_in_phase)
             pbar.update(max(0, delta))
 
-        if step % 25 == 0:
+        if is_main and step % 25 == 0:
             pbar.set_postfix(lm=f"{metrics['lm']:.3f}", aux=f"{metrics['aux']:.3f}", mtp=f"{metrics['mtp']:.3f}")
 
         if processed_tokens >= next_ckpt_tokens or processed_tokens >= target_tokens:
@@ -603,6 +701,8 @@ def run_token_stage(
                     "merged_lora": merged_lora,
                 },
                 ckpt_repo=ckpt_repo,
+                use_fsdp=use_fsdp,
+                is_main=is_main,
             )
             next_ckpt_tokens += ckpt_every_tokens
 
@@ -610,14 +710,23 @@ def run_token_stage(
 
 
 @torch.no_grad()
-def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, target_tokens: int, use_fp16: bool, backend: str = "cuda", device: torch.device | None = None):
+def run_verification_pass(
+    model: nn.Module,
+    loader: DataLoader,
+    moe_cfg: dict,
+    target_tokens: int,
+    use_fp16: bool,
+    backend: str = "cuda",
+    device: torch.device | None = None,
+    is_main: bool = True,
+):
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda_amp = backend in ("cuda", "rocm")
     model.eval()
     amp_dtype = torch.float16 if use_fp16 else torch.bfloat16
     total_lm, total_mtp, batches, seen_tokens = 0.0, 0.0, 0, 0
 
-    for batch in tqdm(loader, desc="Stage 3c: Verification (10M)", unit="batch"):
+    for batch in tqdm(loader, desc="Stage 3c: Verification (10M)", unit="batch", disable=not is_main):
         if seen_tokens >= target_tokens:
             break
         seen_tokens += int(batch.pop("approx_tokens").sum().item())
@@ -630,9 +739,10 @@ def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, t
         total_mtp += metrics["mtp"]
         batches += 1
 
-    avg_lm = total_lm / max(1, batches)
-    ppl = math.exp(min(avg_lm, 20.0))
-    print(f"\n[VERIFY SUMMARY] Avg LM Loss: {avg_lm:.4f} | Perplexity: {ppl:.2f} | Avg MTP Loss: {total_mtp / max(1, batches):.4f}")
+    if is_main:
+        avg_lm = total_lm / max(1, batches)
+        ppl = math.exp(min(avg_lm, 20.0))
+        print(f"\n[VERIFY SUMMARY] Avg LM Loss: {avg_lm:.4f} | Perplexity: {ppl:.2f} | Avg MTP Loss: {total_mtp / max(1, batches):.4f}")
 
 
 def main():
@@ -642,31 +752,43 @@ def main():
     parser.add_argument("--mode", choices=["kaggle", "full"], default="kaggle")
     parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
     parser.add_argument("--data-dir", type=Path, default=Path("../Datasets"))
-    parser.add_argument("--llamacpp-dir", type=Path, default=Path.home() / "Fork" / "llama.cpp", help="Optional path to llama.cpp checkout")
+    parser.add_argument("--llamacpp-dir", type=Path, default=Path.home() / "Fork" / "llama.cpp")
     parser.add_argument("--grad-accum", type=int, default=16)
-    parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID to resume from")
-    parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with the single latest checkpoint")
-    parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest checkpoint every N tokens")
+    parser.add_argument("--resume-from", type=str, default=None)
+    parser.add_argument("--ckpt-repo", type=str, default=None)
+    parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000)
     parser.add_argument("--accelerator", choices=["auto", "cuda", "rocm", "xla", "cpu"], default="auto")
-    parser.add_argument("--max-seq-len", type=int, default=None, help="Override sequence length cap (default: 2048 on kaggle, 16384 on full)")
-    parser.add_argument("--require-multimodal", action="store_true", help="Fail if image_processor is unavailable after processor loading")
-    parser.add_argument("--train-modal-towers", action="store_true", help="Allow vision_tower/audio_tower adaptation during Phase 2 and QAT")
+    parser.add_argument("--fsdp", action="store_true")
+    parser.add_argument(
+        "--fsdp-sharding-strategy",
+        choices=["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"],
+        default="FULL_SHARD",
+    )
+    parser.add_argument("--max-seq-len", type=int, default=None)
+    parser.add_argument("--require-multimodal", action="store_true")
+    parser.add_argument("--train-modal-towers", action="store_true")
     args = parser.parse_args()
 
-    if not preflight_check(args):
+    backend, _ = resolve_device(args.accelerator)
+    rank, _, world_size, device, use_fsdp = init_dist_if_needed(backend)
+    if args.fsdp and not use_fsdp:
+        args.fsdp = False
+    is_main = (rank == 0)
+
+    if not preflight_check(args, is_main=is_main):
         sys.exit(1)
 
     tier_name, upcycled_dir_name, arch_suffix, _ = TIER_UPCYCLED[args.tier]
     upcycled_path = args.work_dir / upcycled_dir_name
     final_name = f"{tier_name}-{args.variant.upper() if args.variant == 'maia' else args.variant.capitalize()}-{arch_suffix}"
     latest_dir = args.work_dir / f"latest_ckpt_{final_name}"
-    backend, device = resolve_device(args.accelerator)
 
     resume_dir = None
     resume_state = {}
     if args.resume_from:
-        resume_dir, resume_state = resolve_resume_checkpoint(args.resume_from, args.work_dir)
-        print(f"[RESUME] State: {resume_state}")
+        resume_dir, resume_state = resolve_resume_checkpoint(args.resume_from, args.work_dir, is_main=is_main)
+        if is_main:
+            print(f"[RESUME] State: {resume_state}")
 
     cfg_source = resume_dir if (resume_dir and (resume_dir / "ikusei_moe_config.json").exists()) else upcycled_path
     moe_cfg = json.loads((cfg_source / "ikusei_moe_config.json").read_text(encoding="utf-8"))
@@ -674,9 +796,12 @@ def main():
     ds_repo = VARIANT_DATASETS[args.variant]
     local_ds = args.data_dir / ds_repo.split("/")[-1] / "data"
     if not local_ds.exists():
-        dl_root = args.data_dir / ds_repo.split("/")[-1]
-        snapshot_download(repo_id=ds_repo, repo_type="dataset", local_dir=str(dl_root))
-        local_ds = dl_root / "data"
+        if is_main:
+            dl_root = args.data_dir / ds_repo.split("/")[-1]
+            snapshot_download(repo_id=ds_repo, repo_type="dataset", local_dir=str(dl_root))
+        if dist.is_initialized():
+            dist.barrier()
+        local_ds = args.data_dir / ds_repo.split("/")[-1] / "data"
 
     use_fp16 = (args.mode == "kaggle" and backend in ("cuda", "rocm"))
     dtype = torch.float16 if use_fp16 else torch.bfloat16
@@ -684,14 +809,16 @@ def main():
     max_seq = args.max_seq_len or default_max_seq
 
     load_path = resume_dir or upcycled_path
-    print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq})")
-    processor = load_processor_safe(load_path, tier=args.tier)
+    if is_main:
+        print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq}, fsdp={use_fsdp})")
+    processor = load_processor_safe(load_path, tier=args.tier, is_main=is_main)
     has_img_proc = hasattr(processor, "image_processor") and processor.image_processor is not None
     if args.require_multimodal and not has_img_proc:
-        print("[ERROR] --require-multimodal set, but no image_processor is available on the loaded processor.", file=sys.stderr)
+        if is_main:
+            print("[ERROR] --require-multimodal set, but no image_processor is available.", file=sys.stderr)
         sys.exit(1)
 
-    use_device_map = args.mode == "kaggle" and backend in ("cuda", "rocm")
+    use_device_map = (args.mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp)
     max_memory = build_max_memory(backend) if use_device_map else None
     model = AutoModelForCausalLM.from_pretrained(
         str(load_path),
@@ -704,9 +831,9 @@ def main():
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
 
-    train_ds = IkuseiParquetStream(list(local_ds.glob("train-*.parquet")), processor, max_seq)
-    qat_ds = IkuseiParquetStream(list(local_ds.glob("qat-*.parquet")), processor, max_seq)
-    verify_ds = IkuseiParquetStream(list(local_ds.glob("verify-*.parquet")), processor, max_seq)
+    train_ds = IkuseiParquetStream(list(local_ds.glob("train-*.parquet")), processor, max_seq, rank=rank, world_size=world_size)
+    qat_ds = IkuseiParquetStream(list(local_ds.glob("qat-*.parquet")), processor, max_seq, rank=rank, world_size=world_size)
+    verify_ds = IkuseiParquetStream(list(local_ds.glob("verify-*.parquet")), processor, max_seq, rank=rank, world_size=world_size)
 
     train_loader = DataLoader(train_ds, batch_size=1)
     qat_loader = DataLoader(qat_ds, batch_size=1)
@@ -720,9 +847,12 @@ def main():
     if res_rank <= 1:
         p1_start = res_tokens if res_rank == 1 else 0
         if p1_start < 20_000_000:
-            print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
+            if is_main:
+                print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
             configure_phase1_trainable(model)
-            opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0)
+            if use_fsdp:
+                model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+            opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
             run_token_stage(
                 model=model,
@@ -743,16 +873,28 @@ def main():
                 merged_lora=False,
                 backend=backend,
                 device=device,
+                use_fsdp=use_fsdp,
+                is_main=is_main,
             )
             del opt1, sched1
+            if use_fsdp and isinstance(model, FSDP):
+                with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
+                    sd = model.state_dict()
+                    base = model.module
+                model = base
+                if is_main:
+                    model.load_state_dict(sd)
             sync_accelerator(backend)
 
     if res_rank <= 2:
         p2_start = res_tokens if res_rank == 2 else 0
         if p2_start < 40_000_000:
-            print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
+            if is_main:
+                print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
             model = configure_phase2_trainable(model, args.mode, train_modal_towers=args.train_modal_towers)
-            opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5)
+            if use_fsdp:
+                model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+            opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5, use_fsdp=use_fsdp)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
             run_token_stage(
                 model=model,
@@ -773,18 +915,29 @@ def main():
                 merged_lora=False,
                 backend=backend,
                 device=device,
+                use_fsdp=use_fsdp,
+                is_main=is_main,
             )
             del opt2, sched2
+            if use_fsdp and isinstance(model, FSDP):
+                with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
+                    sd = model.state_dict()
+                    base = model.module
+                model = base
+                if is_main:
+                    model.load_state_dict(sd)
             sync_accelerator(backend)
 
     if args.mode == "kaggle" and not already_merged and hasattr(model, "merge_and_unload"):
-        print("[MERGE] Folding Phase 2 LoRA adapters into base weights before 4-bit QAT...")
+        if is_main:
+            print("[MERGE] Folding Phase 2 LoRA adapters into base weights before 4-bit QAT...")
         model = model.merge_and_unload()
         already_merged = True
 
     if res_rank <= 3:
         q_start = res_tokens if res_rank == 3 else 0
-        print(f"\n=== Phase 3: 4-Bit Quantization-Aware Training (15M Tokens | start={q_start:,}) ===")
+        if is_main:
+            print(f"\n=== Phase 3: 4-Bit Quantization-Aware Training (15M Tokens | start={q_start:,}) ===")
         from torchao.quantization.prototype.qat import Int4WeightOnlyQATQuantizer
         qat_quantizer = Int4WeightOnlyQATQuantizer(groupsize=128)
         model = qat_quantizer.prepare(model)
@@ -796,7 +949,9 @@ def main():
             else:
                 p.requires_grad = True
 
-        opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6)
+        if use_fsdp:
+            model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+        opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6, use_fsdp=use_fsdp)
         sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
         run_token_stage(
             model=model,
@@ -817,16 +972,32 @@ def main():
             merged_lora=already_merged,
             backend=backend,
             device=device,
+            use_fsdp=use_fsdp,
+            is_main=is_main,
         )
+        if use_fsdp and isinstance(model, FSDP):
+            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)):
+                sd = model.state_dict()
+                base = model.module
+            model = base
+            if is_main:
+                model.load_state_dict(sd)
+            use_fsdp = False
         model = qat_quantizer.convert(model)
 
-    run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16, backend=backend, device=device)
+    run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16, backend=backend, device=device, is_main=is_main)
 
     final_out = args.work_dir / final_name
-    final_out.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(final_out)
-    save_processor_safe(processor, final_out)
-    print(f"\n[COMPLETE] Final QAT-calibrated model saved to: {final_out}")
+    if is_main:
+        final_out.mkdir(parents=True, exist_ok=True)
+    save_model_checkpoint(model, final_out, use_fsdp=use_fsdp, is_main=is_main)
+    if is_main:
+        save_processor_safe(processor, final_out)
+        print(f"\n[COMPLETE] Final QAT-calibrated model saved to: {final_out}")
+
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
