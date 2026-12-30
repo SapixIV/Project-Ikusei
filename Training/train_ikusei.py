@@ -1,12 +1,14 @@
 import argparse
 import datetime
 import gc
+import inspect
 import io
 import json
 import math
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -56,6 +58,31 @@ BASE_REPO_BY_TIER = {
 }
 
 PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
+
+
+@dataclass
+class ProcessorBundle:
+    processor: object
+    tokenizer: object
+    image_processor: object | None = None
+    audio_processor: object | None = None
+    supports_images: bool = False
+    supports_audio: bool = False
+
+    def apply_chat_template(self, messages, tokenize: bool = False, add_generation_prompt: bool = False):
+        target = self.processor if hasattr(self.processor, "apply_chat_template") else self.tokenizer
+        if hasattr(target, "apply_chat_template"):
+            return target.apply_chat_template(
+                messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt
+            )
+        return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+    def __call__(self, *args, **kwargs):
+        if not self.supports_images:
+            kwargs.pop("images", None)
+        if not self.supports_audio:
+            kwargs.pop("audio", None)
+        return self.processor(*args, **kwargs)
 
 
 def init_dist_if_needed(backend: str) -> tuple[int, int, int, torch.device, bool]:
@@ -172,51 +199,111 @@ def _build_audio_processor(load_path: Path, proc_cfg: dict, tier: str | None):
     return None
 
 
-def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool = True):
+def _try_assemble_gemma4_processor(tokenizer, image_processor, audio_processor, proc_cfg: dict):
     try:
-        return AutoProcessor.from_pretrained(str(load_path))
-    except OSError as exc:
-        tokenizer = AutoTokenizer.from_pretrained(str(load_path))
-        proc_cfg_path = load_path / "processor_config.json"
-        proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
+        from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
+    except Exception:
+        return None
 
-        image_processor = _build_image_processor(load_path, proc_cfg, tier)
-        audio_processor = _build_audio_processor(load_path, proc_cfg, tier)
+    sig = inspect.signature(Gemma4Processor.__init__)
+    params = sig.parameters
+    kwargs = {}
 
-        try:
-            from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
-            kwargs = {"tokenizer": tokenizer}
-            if image_processor is not None:
-                kwargs["image_processor"] = image_processor
-            if audio_processor is not None:
-                kwargs["audio_processor"] = audio_processor
-            if "chat_template" in proc_cfg:
-                kwargs["chat_template"] = proc_cfg["chat_template"]
-            processor = Gemma4Processor(**kwargs)
+    if "tokenizer" in params:
+        kwargs["tokenizer"] = tokenizer
+    if "image_processor" in params and image_processor is not None:
+        kwargs["image_processor"] = image_processor
+    if "audio_processor" in params and audio_processor is not None:
+        kwargs["audio_processor"] = audio_processor
+    if "feature_extractor" in params and audio_processor is not None:
+        kwargs["feature_extractor"] = audio_processor
+    if "chat_template" in params and "chat_template" in proc_cfg:
+        kwargs["chat_template"] = proc_cfg["chat_template"]
+
+    missing = [
+        name
+        for name, p in params.items()
+        if name != "self"
+        and p.default is inspect.Parameter.empty
+        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and name not in kwargs
+    ]
+    if missing:
+        return None
+
+    try:
+        return Gemma4Processor(**kwargs)
+    except Exception:
+        return None
+
+
+def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool = True) -> ProcessorBundle:
+    tokenizer = AutoTokenizer.from_pretrained(str(load_path))
+    proc_cfg_path = load_path / "processor_config.json"
+    proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
+
+    image_processor = _build_image_processor(load_path, proc_cfg, tier)
+    audio_processor = _build_audio_processor(load_path, proc_cfg, tier)
+
+    try:
+        auto_proc = AutoProcessor.from_pretrained(str(load_path))
+        img_p = getattr(auto_proc, "image_processor", None) or image_processor
+        aud_p = (
+            getattr(auto_proc, "audio_processor", None)
+            or getattr(auto_proc, "feature_extractor", None)
+            or audio_processor
+        )
+        return ProcessorBundle(
+            processor=auto_proc,
+            tokenizer=getattr(auto_proc, "tokenizer", tokenizer),
+            image_processor=img_p,
+            audio_processor=aud_p,
+            supports_images=img_p is not None,
+            supports_audio=aud_p is not None,
+        )
+    except Exception as exc:
+        assembled = _try_assemble_gemma4_processor(tokenizer, image_processor, audio_processor, proc_cfg)
+        if assembled is not None:
             if is_main:
                 print(
-                    f"[PROC] Built Gemma4Processor fallback "
-                    f"(image_processor={type(image_processor).__name__ if image_processor else None}, "
-                    f"audio_processor={type(audio_processor).__name__ if audio_processor else None})"
+                    f"[PROC] Assembled Gemma4Processor "
+                    f"(images={image_processor is not None}, audio={audio_processor is not None})"
                 )
-            return processor
-        except Exception as proc_exc:
-            if is_main:
-                print(
-                    f"[WARN] AutoProcessor unavailable ({exc}); Gemma4Processor fallback failed ({proc_exc}). "
-                    f"Using AutoTokenizer (text-only)."
-                )
-            return tokenizer
+            return ProcessorBundle(
+                processor=assembled,
+                tokenizer=tokenizer,
+                image_processor=image_processor,
+                audio_processor=audio_processor,
+                supports_images=image_processor is not None,
+                supports_audio=audio_processor is not None,
+            )
+
+        if is_main:
+            print(
+                f"[WARN] AutoProcessor unavailable for E2B/E4B checkpoint ({exc}); "
+                f"using tokenizer bundle (images={image_processor is not None}, audio={audio_processor is not None})."
+            )
+        return ProcessorBundle(
+            processor=tokenizer,
+            tokenizer=tokenizer,
+            image_processor=image_processor,
+            audio_processor=audio_processor,
+            supports_images=False,
+            supports_audio=False,
+        )
 
 
 def save_processor_safe(processor, out_dir: Path):
+    bundle = processor if isinstance(processor, ProcessorBundle) else None
+    raw = bundle.processor if bundle is not None else processor
     try:
-        processor.save_pretrained(out_dir)
+        raw.save_pretrained(out_dir)
+        return
     except Exception as exc:
         print(f"[WARN] processor.save_pretrained failed ({exc}); saving tokenizer fallback.")
-        tok = getattr(processor, "tokenizer", processor)
-        if hasattr(tok, "save_pretrained"):
-            tok.save_pretrained(out_dir)
+    tok = bundle.tokenizer if bundle is not None else getattr(raw, "tokenizer", raw)
+    if hasattr(tok, "save_pretrained"):
+        tok.save_pretrained(out_dir)
 
 
 def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
@@ -360,11 +447,8 @@ class IkuseiParquetStream(IterableDataset):
         self.max_length = max_length
 
     def __iter__(self):
-        has_vision = hasattr(self.processor, "image_processor") and self.processor.image_processor is not None
-        has_audio = (
-            (hasattr(self.processor, "audio_processor") and self.processor.audio_processor is not None)
-            or (hasattr(self.processor, "feature_extractor") and self.processor.feature_extractor is not None)
-        )
+        has_vision = bool(getattr(self.processor, "supports_images", False))
+        has_audio = bool(getattr(self.processor, "supports_audio", False))
 
         for path in self.shard_paths:
             pf = pq.ParquetFile(path)
@@ -821,7 +905,7 @@ def main():
     if is_main:
         print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq}, fsdp={use_fsdp})")
     processor = load_processor_safe(load_path, tier=args.tier, is_main=is_main)
-    has_img_proc = hasattr(processor, "image_processor") and processor.image_processor is not None
+    has_img_proc = bool(getattr(processor, "supports_images", False))
     if args.require_multimodal and not has_img_proc:
         if is_main:
             print("[ERROR] --require-multimodal set, but no image_processor is available.", file=sys.stderr)
