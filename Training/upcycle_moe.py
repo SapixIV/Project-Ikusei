@@ -66,10 +66,13 @@ TIER_ARCH = {
 
 
 def is_upcycled_ready(out_dir: Path) -> bool:
+    shards = sorted(out_dir.glob("model-*.safetensors")) if out_dir.exists() else []
+    has_index = (out_dir / "model.safetensors.index.json").exists() if len(shards) > 1 else True
     return (
         out_dir.exists()
         and (out_dir / "ikusei_moe_config.json").exists()
-        and any(out_dir.glob("*.safetensors"))
+        and bool(shards)
+        and has_index
     )
 
 
@@ -129,10 +132,8 @@ def slice_and_perturb_experts(
         start = (e * expert_dim) % full_dim
         end = start + expert_dim
         if is_down_proj:
-            # Dense down_proj is (hidden_size, intermediate_size); slice along intermediate dim.
             w_slice = weight[:, start:end].clone() * 0.25
         else:
-            # Dense gate_proj/up_proj is (intermediate_size, hidden_size); slice along intermediate dim.
             w_slice = weight[start:end, :].clone()
 
         noise = torch.randn(w_slice.shape, generator=gen, dtype=torch.float32) * 0.002
@@ -141,8 +142,9 @@ def slice_and_perturb_experts(
     return experts
 
 
-def write_safetensors_index(out_dir: Path) -> Path | None:
-    shards = sorted(out_dir.glob("model-*.safetensors"))
+def write_safetensors_index(out_dir: Path, pattern: str = "model-*.safetensors") -> Path | None:
+    out_dir = Path(out_dir)
+    shards = sorted(out_dir.glob(pattern))
     if not shards:
         return None
 
@@ -241,7 +243,6 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
             gate_stack = torch.stack(bucket["gate_proj"], dim=0)
             up_stack = torch.stack(bucket["up_proj"], dim=0)
             gate_up = torch.cat([gate_stack, up_stack], dim=1).contiguous()
-            # Gemma4TextExperts expects down_proj as (num_experts, hidden_size, moe_intermediate_size).
             down_stack = torch.stack(bucket["down_proj"], dim=0).contiguous()
 
             expected_gate_up = (
@@ -380,8 +381,21 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tier", choices=TIER_ARCH.keys(), required=True)
+    parser.add_argument("--tier", choices=TIER_ARCH.keys(), required=False)
     parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
+    parser.add_argument(
+        "--reindex-dir",
+        type=Path,
+        default=None,
+        help="Write model.safetensors.index.json for an existing checkpoint directory and exit.",
+    )
     args = parser.parse_args()
+
+    if args.reindex_dir is not None:
+        write_safetensors_index(args.reindex_dir)
+        sys.exit(0)
+
+    if args.tier is None:
+        parser.error("--tier is required unless --reindex-dir is set.")
 
     upcycle_tier(args.tier, args.work_dir)
