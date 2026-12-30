@@ -79,20 +79,32 @@ def preflight_check(tier: str, work_dir: Path) -> bool:
     failures = []
 
     if not heretic_path.exists():
-        failures.append(f"Missing Stage 1 Heretic directory: {heretic_path} (run `prepare_heretic_base.py --tier {tier}` first)")
+        failures.append(
+            f"Missing Stage 1 Heretic directory: {heretic_path} "
+            f"(run `prepare_heretic_base.py --tier {tier}` first)"
+        )
     else:
         if not (heretic_path / "config.json").exists():
             failures.append(f"Missing config.json in {heretic_path}")
         if not list(heretic_path.glob("*.safetensors")):
             failures.append(f"No .safetensors shards found in {heretic_path}")
 
-    if spec["shared_intermediate"] % 8 != 0 or spec["shared_intermediate"] // 8 != spec["expert_intermediate"]:
-        failures.append(f"Dimension mismatch in TIER_ARCH['{tier}']: expert_intermediate must equal shared_intermediate // 8.")
+    if (
+        spec["shared_intermediate"] % 8 != 0
+        or spec["shared_intermediate"] // 8 != spec["expert_intermediate"]
+    ):
+        failures.append(
+            f"Dimension mismatch in TIER_ARCH['{tier}']: "
+            f"expert_intermediate must equal shared_intermediate // 8."
+        )
 
     work_dir.mkdir(parents=True, exist_ok=True)
     free_gb = shutil.disk_usage(work_dir).free / (1024**3)
     if free_gb < spec["min_disk_gb"]:
-        failures.append(f"Insufficient disk space at '{work_dir}': {free_gb:.1f} GB free, need >= {spec['min_disk_gb']} GB.")
+        failures.append(
+            f"Insufficient disk space at '{work_dir}': "
+            f"{free_gb:.1f} GB free, need >= {spec['min_disk_gb']} GB."
+        )
 
     if failures:
         print("=" * 72)
@@ -140,7 +152,9 @@ def write_safetensors_index(out_dir: Path) -> Path | None:
         with safe_open(shard, framework="pt", device="cpu") as f:
             for key in f.keys():
                 if key in weight_map:
-                    raise ValueError(f"Duplicate tensor key '{key}' across shards in {out_dir}")
+                    raise ValueError(
+                        f"Duplicate tensor key '{key}' across shards in {out_dir}"
+                    )
                 weight_map[key] = shard.name
 
     index_payload = {
@@ -149,11 +163,14 @@ def write_safetensors_index(out_dir: Path) -> Path | None:
     }
     index_path = out_dir / "model.safetensors.index.json"
     index_path.write_text(json.dumps(index_payload, indent=2), encoding="utf-8")
-    print(f"  Wrote {index_path.name} ({len(weight_map)} tensors across {len(shards)} shards)")
+    print(
+        f"  Wrote {index_path.name} "
+        f"({len(weight_map)} tensors across {len(shards)} shards)"
+    )
     return index_path
 
 
-def upcycle_tier(tier: str, work_dir: Path):
+def upcycle_tier(tier: str, work_dir: Path) -> Path:
     spec = TIER_ARCH[tier]
     heretic_path = work_dir / spec["heretic_dir"]
     out_dir = work_dir / spec["upcycled_dir"]
@@ -169,7 +186,9 @@ def upcycle_tier(tier: str, work_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for cfg_file in heretic_path.glob("*"):
-        if cfg_file.is_file() and not cfg_file.name.endswith((".safetensors", "config.json")):
+        if cfg_file.is_file() and not cfg_file.name.endswith(
+            (".safetensors", "config.json")
+        ):
             shutil.copy2(cfg_file, out_dir / cfg_file.name)
 
     hf_cfg = json.loads((heretic_path / "config.json").read_text(encoding="utf-8"))
@@ -191,7 +210,7 @@ def upcycle_tier(tier: str, work_dir: Path):
     bytes_in_shard = 0
     max_shard_bytes = 4_500_000_000
 
-    def flush_shard():
+    def flush_shard() -> None:
         nonlocal out_tensors, shard_idx, bytes_in_shard
         if not out_tensors:
             return
@@ -202,7 +221,7 @@ def upcycle_tier(tier: str, work_dir: Path):
         bytes_in_shard = 0
         shard_idx += 1
 
-    def add_tensor(k: str, t: torch.Tensor):
+    def add_tensor(k: str, t: torch.Tensor) -> None:
         nonlocal bytes_in_shard
         out_tensors[k] = t.contiguous()
         bytes_in_shard += t.numel() * t.element_size()
@@ -222,6 +241,98 @@ def upcycle_tier(tier: str, work_dir: Path):
 
             if key.endswith(".post_feedforward_layernorm.weight"):
                 layer_prefix = key.rsplit(".post_feedforward_layernorm.weight", 1)[0]
-                add_tensor(f"{layer_prefix}.post_feedforward_layernorm_1.weight", tensor.clone())
-                add_tensor(f"{layer_prefix}.post_feedforward_layernorm_2.weight", tensor.clone())
                 add_tensor(
+                    f"{layer_prefix}.post_feedforward_layernorm_1.weight",
+                    tensor.clone(),
+                )
+                add_tensor(
+                    f"{layer_prefix}.post_feedforward_layernorm_2.weight",
+                    tensor.clone(),
+                )
+                add_tensor(
+                    f"{layer_prefix}.pre_feedforward_layernorm_2.weight",
+                    tensor.clone(),
+                )
+
+            if (
+                ".mlp.gate_proj.weight" in key
+                or ".mlp.up_proj.weight" in key
+                or ".mlp.down_proj.weight" in key
+            ):
+                proj_name = key.split(".mlp.")[-1]
+                layer_prefix = key.split(".mlp.")[0]
+
+                is_down = proj_name.startswith("down_proj")
+                expert_slices = slice_and_perturb_experts(
+                    tensor,
+                    spec["num_routed_experts"],
+                    spec["expert_intermediate"],
+                    is_down,
+                    gen,
+                )
+                for e_idx, e_tensor in enumerate(expert_slices):
+                    add_tensor(
+                        f"{layer_prefix}.experts.{e_idx}.{proj_name}", e_tensor
+                    )
+
+                if proj_name == "gate_proj.weight":
+                    router_w = (
+                        torch.randn(
+                            (spec["num_routed_experts"], spec["hidden_size"]),
+                            generator=gen,
+                            dtype=torch.float32,
+                        )
+                        * (1.0 / math.sqrt(spec["hidden_size"]))
+                    )
+                    add_tensor(
+                        f"{layer_prefix}.router.proj.weight",
+                        router_w.to(tensor.dtype),
+                    )
+                    add_tensor(
+                        f"{layer_prefix}.router.scale",
+                        torch.ones(spec["hidden_size"], dtype=tensor.dtype),
+                    )
+                    add_tensor(
+                        f"{layer_prefix}.router.per_expert_scale",
+                        torch.ones(spec["num_routed_experts"], dtype=tensor.dtype),
+                    )
+
+    ref_dtype = embed_weight.dtype if embed_weight is not None else torch.bfloat16
+    for h_idx in range(spec["num_mtp_heads"]):
+        mtp_proj = torch.eye(spec["hidden_size"], dtype=torch.float32)
+        mtp_noise = (
+            torch.randn((spec["hidden_size"], spec["hidden_size"]), generator=gen)
+            * 0.005
+        )
+        add_tensor(
+            f"model.mtp_heads.{h_idx}.proj.weight",
+            (mtp_proj + mtp_noise).to(ref_dtype),
+        )
+        add_tensor(
+            f"model.mtp_heads.{h_idx}.norm.weight",
+            torch.ones(spec["hidden_size"], dtype=ref_dtype),
+        )
+
+    flush_shard()
+    write_safetensors_index(out_dir)
+
+    manifest = {
+        **spec,
+        "router_aux_loss_coef": 0.015,
+        "router_z_loss_coef": 0.001,
+        "mtp_loss_weight": 0.2,
+    }
+    (out_dir / "ikusei_moe_config.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+    print(f"[DONE] Native Gemma 4 MoE + MTP skeleton saved to {out_dir}")
+    return out_dir
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tier", choices=TIER_ARCH.keys(), required=True)
+    parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
+    args = parser.parse_args()
+
+    upcycle_tier(args.tier, args.work_dir)
