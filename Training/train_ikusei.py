@@ -179,14 +179,10 @@ def sync_accelerator(backend: str):
         torch.cuda.empty_cache()
 
 
-def _build_image_processor(load_path: Path, proc_cfg: dict, tier: str | None):
+def _build_image_processor(load_path: Path, proc_cfg: dict, tier: str | None, language_model_only: bool = False):
+    if language_model_only:
+        return None
     img_cfg = proc_cfg.get("image_processor") if isinstance(proc_cfg, dict) else None
-    for candidate in (load_path, load_path / "preprocessor_config.json"):
-        if candidate.is_file():
-            try:
-                return AutoImageProcessor.from_pretrained(str(load_path))
-            except Exception:
-                pass
     if isinstance(img_cfg, dict) and img_cfg:
         try:
             return AutoImageProcessor.from_dict(img_cfg)
@@ -198,14 +194,9 @@ def _build_image_processor(load_path: Path, proc_cfg: dict, tier: str | None):
         return Gemma4ImageProcessor(**kwargs)
     except Exception:
         pass
-    base_repo = BASE_REPO_BY_TIER.get(tier or "")
-    if base_repo:
+    if tier not in ("tane", "naegi") and (load_path / "preprocessor_config.json").is_file():
         try:
-            downloaded = hf_hub_download(repo_id=base_repo, filename="processor_config.json")
-            base_cfg = json.loads(Path(downloaded).read_text(encoding="utf-8"))
-            base_img = base_cfg.get("image_processor")
-            if isinstance(base_img, dict):
-                return AutoImageProcessor.from_dict(base_img)
+            return AutoImageProcessor.from_pretrained(str(load_path))
         except Exception:
             pass
     return None
@@ -328,14 +319,43 @@ def _try_assemble_gemma4_processor(
         return None
 
 
-def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool = True) -> ProcessorBundle:
+def load_processor_safe(
+    load_path: Path,
+    tier: str | None = None,
+    is_main: bool = True,
+    language_model_only: bool = False,
+) -> ProcessorBundle:
     tokenizer = AutoTokenizer.from_pretrained(str(load_path))
     proc_cfg_path = load_path / "processor_config.json"
     proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
 
-    image_processor = _build_image_processor(load_path, proc_cfg, tier)
-    audio_processor = _build_audio_processor(load_path, proc_cfg, tier)
-    video_processor = _build_video_processor(load_path, proc_cfg, tier)
+    image_processor = _build_image_processor(load_path, proc_cfg, tier, language_model_only=language_model_only)
+    audio_processor = None if language_model_only else _build_audio_processor(load_path, proc_cfg, tier)
+    video_processor = None if language_model_only else _build_video_processor(load_path, proc_cfg, tier)
+
+    is_unified_edge_gemma4 = tier in ("tane", "naegi")
+    if is_unified_edge_gemma4 or language_model_only:
+        assembled = _try_assemble_gemma4_processor(
+            tokenizer, image_processor, audio_processor, video_processor, proc_cfg
+        )
+        raw_proc = assembled if assembled is not None else tokenizer
+        if is_main:
+            mode_tag = "language-model-only" if language_model_only else "processor_config.json"
+            print(
+                f"[PROC] Loaded Gemma4 processor via {mode_tag} "
+                f"(images={image_processor is not None}, audio={audio_processor is not None}, "
+                f"video={video_processor is not None})"
+            )
+        return ProcessorBundle(
+            processor=raw_proc,
+            tokenizer=tokenizer,
+            image_processor=image_processor,
+            audio_processor=audio_processor,
+            video_processor=video_processor,
+            supports_images=image_processor is not None,
+            supports_audio=audio_processor is not None,
+            supports_video=video_processor is not None,
+        )
 
     try:
         auto_proc = AutoProcessor.from_pretrained(str(load_path))
@@ -361,12 +381,6 @@ def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool 
             tokenizer, image_processor, audio_processor, video_processor, proc_cfg
         )
         if assembled is not None:
-            if is_main:
-                print(
-                    f"[PROC] Assembled Gemma4Processor "
-                    f"(images={image_processor is not None}, audio={audio_processor is not None}, "
-                    f"video={video_processor is not None})"
-                )
             return ProcessorBundle(
                 processor=assembled,
                 tokenizer=tokenizer,
@@ -377,19 +391,14 @@ def load_processor_safe(load_path: Path, tier: str | None = None, is_main: bool 
                 supports_audio=audio_processor is not None,
                 supports_video=video_processor is not None,
             )
-
         if is_main:
-            print(
-                f"[WARN] AutoProcessor unavailable for E2B/E4B checkpoint ({exc}); "
-                f"using tokenizer bundle (images={image_processor is not None}, "
-                f"audio={audio_processor is not None}, video={video_processor is not None})."
-            )
+            print(f"[WARN] AutoProcessor fallback to tokenizer ({exc}).")
         return ProcessorBundle(
             processor=tokenizer,
             tokenizer=tokenizer,
-            image_processor=image_processor,
-            audio_processor=audio_processor,
-            video_processor=video_processor,
+            image_processor=None,
+            audio_processor=None,
+            video_processor=None,
             supports_images=False,
             supports_audio=False,
             supports_video=False,
@@ -401,12 +410,17 @@ def save_processor_safe(processor, out_dir: Path):
     raw = bundle.processor if bundle is not None else processor
     try:
         raw.save_pretrained(out_dir)
-        return
     except Exception as exc:
         print(f"[WARN] processor.save_pretrained failed ({exc}); saving tokenizer fallback.")
-    tok = bundle.tokenizer if bundle is not None else getattr(raw, "tokenizer", raw)
-    if hasattr(tok, "save_pretrained"):
-        tok.save_pretrained(out_dir)
+        tok = bundle.tokenizer if bundle is not None else getattr(raw, "tokenizer", raw)
+        if hasattr(tok, "save_pretrained"):
+            tok.save_pretrained(out_dir)
+    stray = out_dir / "preprocessor_config.json"
+    if stray.exists():
+        try:
+            stray.unlink()
+        except Exception:
+            pass
 
 
 def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
@@ -548,6 +562,9 @@ def wrap_fsdp(
     cpu_offload: bool = False,
     sync_module_states: bool = True,
 ) -> FSDP:
+    from torch.distributed.fsdp import BackwardPrefetch
+    from torch.distributed.fsdp.wrap import _or_policy, size_based_auto_wrap_policy
+
     strategy_map = {
         "FULL_SHARD": ShardingStrategy.FULL_SHARD,
         "SHARD_GRAD_OP": ShardingStrategy.SHARD_GRAD_OP,
@@ -571,11 +588,13 @@ def wrap_fsdp(
         }:
             layer_cls.add(type(mod))
 
-    auto_wrap_policy = (
-        partial(transformer_auto_wrap_policy, transformer_layer_cls=layer_cls)
-        if layer_cls
-        else None
-    )
+    policies = []
+    if layer_cls:
+        policies.append(partial(transformer_auto_wrap_policy, transformer_layer_cls=layer_cls))
+    # Cap large non-layer containers (e.g. lm_head / embeddings / experts) so FlatParamHandle._get_shard
+    # does not allocate multi-GiB contiguous clones on 14.56 GiB T4 GPUs.
+    policies.append(partial(size_based_auto_wrap_policy, min_num_params=25_000_000))
+    auto_wrap_policy = partial(_or_policy, policies=policies) if policies else None
 
     def _meta_init_fn(module: nn.Module) -> None:
         module.to_empty(device=device, recurse=False)
@@ -584,14 +603,14 @@ def wrap_fsdp(
     offload = CPUOffload(offload_params=True) if cpu_offload else None
 
     rank = dist.get_rank() if dist.is_initialized() else 0
+    _release_memory(device)
     _log_mem_breadcrumb(
         f"pre-wrap_fsdp (strategy={strategy_name}, offload={cpu_offload}, sync={sync_module_states or has_meta})",
         rank,
         is_main=(rank == 0),
     )
 
-    wrapped = FSDP(
-        model,
+    fsdp_kwargs = dict(
         sharding_strategy=strategy_map[strategy_name],
         mixed_precision=mp_policy,
         auto_wrap_policy=auto_wrap_policy,
@@ -601,7 +620,24 @@ def wrap_fsdp(
         use_orig_params=True,
         sync_module_states=(sync_module_states or has_meta),
         limit_all_gathers=True,
+        backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
+        forward_prefetch=False,
     )
+
+    try:
+        wrapped = FSDP(model, **fsdp_kwargs)
+    except torch.OutOfMemoryError:
+        _release_memory(device)
+        if rank == 0:
+            print(
+                "[WARN] FSDP wrap OOM on tight VRAM; retrying with SHARD_GRAD_OP/offload and no prefetch.",
+                flush=True,
+            )
+        fsdp_kwargs["backward_prefetch"] = None
+        fsdp_kwargs["forward_prefetch"] = False
+        fsdp_kwargs["cpu_offload"] = CPUOffload(offload_params=True)
+        wrapped = FSDP(model, **fsdp_kwargs)
+
     _release_memory(device)
     return wrapped
 
@@ -1119,6 +1155,7 @@ def main():
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--require-multimodal", action="store_true")
     parser.add_argument("--train-modal-towers", action="store_true")
+    parser.add_argument("--language-model-only", action="store_true")
     args = parser.parse_args()
 
     backend, _ = resolve_device(args.accelerator)
@@ -1164,7 +1201,9 @@ def main():
     load_path = resume_dir or upcycled_path
     if is_main:
         print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq}, fsdp={use_fsdp})")
-    processor = load_processor_safe(load_path, tier=args.tier, is_main=is_main)
+    processor = load_processor_safe(
+        load_path, tier=args.tier, is_main=is_main, language_model_only=args.language_model_only
+    )
     has_img_proc = bool(getattr(processor, "supports_images", False))
     if args.require_multimodal and not has_img_proc:
         if is_main:
