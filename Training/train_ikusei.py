@@ -15,7 +15,12 @@ from huggingface_hub import HfApi, snapshot_download
 from PIL import Image
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoProcessor, get_cosine_schedule_with_warmup
+from transformers import (
+    AutoModelForCausalLM,
+    AutoProcessor,
+    AutoTokenizer,
+    get_cosine_schedule_with_warmup,
+)
 
 VARIANT_DATASETS = {
     "maia": "Project-Ikusei/Project-Ikusei-MAIA-Mix",
@@ -58,6 +63,35 @@ def sync_accelerator(backend: str):
         xm.mark_step()
     elif backend in ("cuda", "rocm") and torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def load_processor_safe(load_path: Path):
+    """Loads AutoProcessor when supported, falling back cleanly for Gemma 4 E2B repos without preprocessor_config.json."""
+    try:
+        return AutoProcessor.from_pretrained(str(load_path))
+    except OSError as exc:
+        tokenizer = AutoTokenizer.from_pretrained(str(load_path))
+        try:
+            from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
+            proc_cfg_path = load_path / "processor_config.json"
+            proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
+            kwargs = {"tokenizer": tokenizer}
+            if "chat_template" in proc_cfg:
+                kwargs["chat_template"] = proc_cfg["chat_template"]
+            return Gemma4Processor(**kwargs)
+        except Exception:
+            print(f"[WARN] AutoProcessor unavailable ({exc}); using AutoTokenizer fallback.")
+            return tokenizer
+
+
+def save_processor_safe(processor, out_dir: Path):
+    try:
+        processor.save_pretrained(out_dir)
+    except Exception as exc:
+        print(f"[WARN] processor.save_pretrained failed ({exc}); saving tokenizer fallback.")
+        tok = getattr(processor, "tokenizer", processor)
+        if hasattr(tok, "save_pretrained"):
+            tok.save_pretrained(out_dir)
 
 
 def preflight_check(args) -> bool:
@@ -120,37 +154,49 @@ class IkuseiParquetStream(IterableDataset):
         self.max_length = max_length
 
     def __iter__(self):
+        has_vision = hasattr(self.processor, "image_processor") and self.processor.image_processor is not None
         for path in self.shard_paths:
             pf = pq.ParquetFile(path)
             for batch in pf.iter_batches(batch_size=32, columns=["messages", "images", "num_tokens"]):
                 data = batch.to_pydict()
                 for msgs, img_bytes_list, n_tok in zip(data["messages"], data["images"], data["num_tokens"]):
                     pil_images = []
-                    for b in img_bytes_list:
-                        try:
-                            pil_images.append(Image.open(io.BytesIO(b)).convert("RGB"))
-                        except Exception:
-                            continue
+                    if has_vision:
+                        for b in img_bytes_list:
+                            try:
+                                pil_images.append(Image.open(io.BytesIO(b)).convert("RGB"))
+                            except Exception:
+                                continue
 
                     formatted_msgs = []
                     img_cursor = 0
                     for m in msgs:
-                        if m["role"] == "user" and img_cursor < len(pil_images):
+                        if has_vision and m["role"] == "user" and img_cursor < len(pil_images):
                             content_blocks = [{"type": "image"} for _ in range(len(pil_images) - img_cursor)]
                             content_blocks.append({"type": "text", "text": m["content"]})
                             formatted_msgs.append({"role": "user", "content": content_blocks})
                             img_cursor = len(pil_images)
                         else:
-                            formatted_msgs.append({"role": "user" if m["role"] == "user" else m["role"], "content": [{"type": "text", "text": m["content"]}]})
+                            formatted_msgs.append({"role": "user" if m["role"] == "user" else m["role"], "content": m["content"]})
 
-                    text = self.processor.apply_chat_template(formatted_msgs, tokenize=False, add_generation_prompt=False)
-                    inputs = self.processor(
-                        text=text,
-                        images=pil_images if pil_images else None,
-                        return_tensors="pt",
-                        truncation=True,
-                        max_length=self.max_length,
-                    )
+                    if hasattr(self.processor, "apply_chat_template"):
+                        try:
+                            text = self.processor.apply_chat_template(formatted_msgs, tokenize=False, add_generation_prompt=False)
+                        except Exception:
+                            text = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
+                    else:
+                        text = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
+
+                    proc_kwargs = {
+                        "text": text,
+                        "return_tensors": "pt",
+                        "truncation": True,
+                        "max_length": self.max_length,
+                    }
+                    if has_vision and pil_images:
+                        proc_kwargs["images"] = pil_images
+
+                    inputs = self.processor(**proc_kwargs)
                     item = {k: v.squeeze(0) for k, v in inputs.items()}
                     item["labels"] = item["input_ids"].clone()
                     item["approx_tokens"] = int(min(n_tok, self.max_length))
@@ -249,7 +295,7 @@ def overwrite_latest_checkpoint(
     latest_dir.mkdir(parents=True, exist_ok=True)
 
     model.save_pretrained(latest_dir)
-    processor.save_pretrained(latest_dir)
+    save_processor_safe(processor, latest_dir)
     (latest_dir / "ikusei_moe_config.json").write_text(json.dumps(moe_cfg, indent=2), encoding="utf-8")
 
     payload = {
@@ -462,7 +508,7 @@ def main():
 
     load_path = resume_dir or upcycled_path
     print(f"\nLoading model from: {load_path} (dtype={dtype}, max_seq={max_seq})")
-    processor = AutoProcessor.from_pretrained(str(load_path))
+    processor = load_processor_safe(load_path)
     model = AutoModelForCausalLM.from_pretrained(
         str(load_path),
         torch_dtype=dtype,
@@ -593,7 +639,7 @@ def main():
     final_out = args.work_dir / final_name
     final_out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(final_out)
-    processor.save_pretrained(final_out)
+    save_processor_safe(processor, final_out)
     print(f"\n[COMPLETE] Final QAT-calibrated model saved to: {final_out}")
 
 
