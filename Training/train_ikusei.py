@@ -27,6 +27,7 @@ from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
 from transformers import (
+    AutoConfig,
     AutoImageProcessor,
     AutoModelForCausalLM,
     AutoProcessor,
@@ -245,11 +246,17 @@ def wrap_fsdp(model: nn.Module, strategy_name: str, use_fp16: bool, device: torc
         reduce_dtype=param_dtype,
         buffer_dtype=param_dtype,
     )
+
+    def _meta_init_fn(module: nn.Module) -> None:
+        module.to_empty(device=device, recurse=False)
+
+    has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
     return FSDP(
         model,
         sharding_strategy=strategy_map[strategy_name],
         mixed_precision=mp_policy,
         device_id=device,
+        param_init_fn=_meta_init_fn if has_meta else None,
         use_orig_params=True,
         sync_module_states=True,
         limit_all_gathers=True,
@@ -823,17 +830,19 @@ def main():
     use_device_map = (args.mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp)
     max_memory = build_max_memory(backend) if use_device_map else None
     if use_fsdp and world_size > 1:
-        model = None
-        for r in range(world_size):
-            if rank == r:
-                model = AutoModelForCausalLM.from_pretrained(
-                    str(load_path),
-                    dtype=dtype,
-                    low_cpu_mem_usage=True,
-                    device_map=None,
-                )
-            dist.barrier()
-            gc.collect()
+        if is_main:
+            model = AutoModelForCausalLM.from_pretrained(
+                str(load_path),
+                dtype=dtype,
+                low_cpu_mem_usage=True,
+                device_map=None,
+            )
+        else:
+            cfg = AutoConfig.from_pretrained(str(load_path))
+            with torch.device("meta"):
+                model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        dist.barrier()
+        gc.collect()
     else:
         model = AutoModelForCausalLM.from_pretrained(
             str(load_path),
