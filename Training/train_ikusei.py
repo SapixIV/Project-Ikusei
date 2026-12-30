@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import gc
 import io
 import json
 import math
@@ -63,10 +64,11 @@ def init_dist_if_needed(backend: str) -> tuple[int, int, int, torch.device, bool
 
     if backend in ("cuda", "rocm") and torch.cuda.is_available():
         if world_size > 1:
+            device = torch.device(f"cuda:{local_rank}")
             if not dist.is_initialized():
-                dist.init_process_group(backend="nccl")
+                dist.init_process_group(backend="nccl", device_id=device)
             torch.cuda.set_device(local_rank)
-            return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}"), True
+            return rank, local_rank, world_size, device, True
         return 0, 0, 1, torch.device("cuda"), False
 
     if backend == "xla":
@@ -820,12 +822,26 @@ def main():
 
     use_device_map = (args.mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp)
     max_memory = build_max_memory(backend) if use_device_map else None
-    model = AutoModelForCausalLM.from_pretrained(
-        str(load_path),
-        dtype=dtype,
-        device_map="auto" if use_device_map else None,
-        max_memory=max_memory,
-    )
+    if use_fsdp and world_size > 1:
+        model = None
+        for r in range(world_size):
+            if rank == r:
+                model = AutoModelForCausalLM.from_pretrained(
+                    str(load_path),
+                    dtype=dtype,
+                    low_cpu_mem_usage=True,
+                    device_map=None,
+                )
+            dist.barrier()
+            gc.collect()
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(load_path),
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+            device_map="auto" if use_device_map else None,
+            max_memory=max_memory,
+        )
     if backend == "xla":
         model = model.to(device)
     model.config.use_cache = False
