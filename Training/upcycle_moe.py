@@ -129,8 +129,10 @@ def slice_and_perturb_experts(
         start = (e * expert_dim) % full_dim
         end = start + expert_dim
         if is_down_proj:
+            # Dense down_proj is (hidden_size, intermediate_size); slice along intermediate dim.
             w_slice = weight[:, start:end].clone() * 0.25
         else:
+            # Dense gate_proj/up_proj is (intermediate_size, hidden_size); slice along intermediate dim.
             w_slice = weight[start:end, :].clone()
 
         noise = torch.randn(w_slice.shape, generator=gen, dtype=torch.float32) * 0.002
@@ -239,9 +241,29 @@ def upcycle_tier(tier: str, work_dir: Path) -> Path:
             gate_stack = torch.stack(bucket["gate_proj"], dim=0)
             up_stack = torch.stack(bucket["up_proj"], dim=0)
             gate_up = torch.cat([gate_stack, up_stack], dim=1).contiguous()
-            down_stack = torch.stack(
-                [d.t() for d in bucket["down_proj"]], dim=0
-            ).contiguous()
+            # Gemma4TextExperts expects down_proj as (num_experts, hidden_size, moe_intermediate_size).
+            down_stack = torch.stack(bucket["down_proj"], dim=0).contiguous()
+
+            expected_gate_up = (
+                spec["num_routed_experts"],
+                2 * spec["expert_intermediate"],
+                spec["hidden_size"],
+            )
+            expected_down = (
+                spec["num_routed_experts"],
+                spec["hidden_size"],
+                spec["expert_intermediate"],
+            )
+            if gate_up.shape != expected_gate_up:
+                raise ValueError(
+                    f"Unexpected gate_up_proj shape for {layer_prefix}: "
+                    f"{tuple(gate_up.shape)} != {expected_gate_up}"
+                )
+            if down_stack.shape != expected_down:
+                raise ValueError(
+                    f"Unexpected down_proj shape for {layer_prefix}: "
+                    f"{tuple(down_stack.shape)} != {expected_down}"
+                )
 
             add_tensor(f"{layer_prefix}.experts.gate_up_proj", gate_up)
             add_tensor(f"{layer_prefix}.experts.down_proj", down_stack)
