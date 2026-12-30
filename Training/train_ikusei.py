@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from PIL import Image
+from safetensors import safe_open
 from torch.distributed.fsdp import (
     CPUOffload,
     FullStateDictConfig,
@@ -99,6 +100,7 @@ def init_dist_if_needed(backend: str) -> tuple[int, int, int, torch.device, bool
 
     if backend in ("cuda", "rocm") and torch.cuda.is_available():
         if world_size > 1:
+            os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
             device = torch.device(f"cuda:{local_rank}")
             if not dist.is_initialized():
                 dist.init_process_group(backend="nccl", device_id=device)
@@ -385,12 +387,120 @@ def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
     return max_mem
 
 
+def _resolve_safetensors_shards(load_path: Path) -> list[Path]:
+    index_path = load_path / "model.safetensors.index.json"
+    if index_path.exists():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+        shard_names = sorted(set(weight_map.values()))
+        return [load_path / name for name in shard_names if (load_path / name).exists()]
+    return sorted(load_path.glob("*.safetensors"))
+
+
+def _assign_tensor_to_module(model: nn.Module, key: str, tensor: torch.Tensor, dtype: torch.dtype) -> bool:
+    candidates = [key]
+    if not key.startswith("model.") and hasattr(model, "model"):
+        candidates.append(f"model.{key}")
+    if key.startswith("model."):
+        candidates.append(key[len("model."):])
+
+    for cand in candidates:
+        parts = cand.split(".")
+        mod = model
+        ok = True
+        for p in parts[:-1]:
+            if hasattr(mod, p):
+                mod = getattr(mod, p)
+            else:
+                ok = False
+                break
+        if not ok:
+            continue
+        attr = parts[-1]
+        if attr in mod._parameters and mod._parameters[attr] is not None:
+            param = mod._parameters[attr]
+            val = tensor.to(dtype=dtype, device="cpu") if param.is_floating_point() else tensor.to(device="cpu")
+            mod._parameters[attr] = nn.Parameter(val, requires_grad=param.requires_grad)
+            return True
+        if attr in mod._buffers and mod._buffers[attr] is not None:
+            buf = mod._buffers[attr]
+            val = tensor.to(dtype=dtype, device="cpu") if buf.is_floating_point() else tensor.to(device="cpu")
+            mod._buffers[attr] = val
+            return True
+    return False
+
+
+def load_model_from_shards_streamed(
+    load_path: Path,
+    dtype: torch.dtype,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    is_main: bool,
+) -> tuple[nn.Module, bool]:
+    """Stream safetensors shards one at a time onto CPU and populate all ranks without
+    a monolithic rank-0-to-rank-1 NCCL broadcast inside FSDP."""
+    cfg = AutoConfig.from_pretrained(str(load_path))
+    shards = _resolve_safetensors_shards(load_path)
+    if not shards:
+        if is_main:
+            model = AutoModelForCausalLM.from_pretrained(
+                str(load_path),
+                dtype=dtype,
+                low_cpu_mem_usage=True,
+                device_map=None,
+            )
+        else:
+            with torch.device("meta"):
+                model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        return model, True
+
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+
+    # All ranks stream shards sequentially from disk into CPU RAM, assigning only
+    # tensors present in the model and freeing each shard immediately.
+    # For 2 ranks, assigning identical CPU tensors locally avoids the 4.38 GiB
+    # NCCL coalesced broadcast spike during wrap_fsdp.
+    assigned = 0
+    for shard_idx, shard_path in enumerate(shards):
+        if is_main and (shard_idx == 0 or (shard_idx + 1) % 2 == 0 or shard_idx + 1 == len(shards)):
+            print(f"[SHARD-LOAD] Streaming shard {shard_idx + 1}/{len(shards)}: {shard_path.name}")
+        with safe_open(shard_path, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                tensor = f.get_tensor(key)
+                if _assign_tensor_to_module(model, key, tensor, dtype=dtype):
+                    assigned += 1
+                del tensor
+        gc.collect()
+
+    if hasattr(model, "tie_weights"):
+        try:
+            model.tie_weights()
+        except Exception:
+            pass
+
+    remaining_meta = [
+        n for n, p in model.named_parameters() if p.is_meta
+    ] + [
+        n for n, b in model.named_buffers() if b.is_meta
+    ]
+    if remaining_meta:
+        if is_main:
+            print(f"[WARN] {len(remaining_meta)} tensor(s) still on meta after shard stream; falling back to sync_module_states=True.")
+        return model, True
+
+    if is_main:
+        print(f"[SHARD-LOAD] Assigned {assigned} tensors from {len(shards)} shard(s); skipping full-model broadcast.")
+    return model, False
+
+
 def wrap_fsdp(
     model: nn.Module,
     strategy_name: str,
     use_fp16: bool,
     device: torch.device,
     cpu_offload: bool = False,
+    sync_module_states: bool = True,
 ) -> FSDP:
     strategy_map = {
         "FULL_SHARD": ShardingStrategy.FULL_SHARD,
@@ -436,7 +546,7 @@ def wrap_fsdp(
         device_id=device,
         param_init_fn=_meta_init_fn if has_meta else None,
         use_orig_params=True,
-        sync_module_states=True,
+        sync_module_states=(sync_module_states or has_meta),
         limit_all_gathers=True,
     )
     gc.collect()
@@ -477,7 +587,7 @@ def preflight_check(args, is_main: bool = True) -> bool:
         if total_vram < req_vram:
             failures.append(f"Insufficient VRAM for tier='{args.tier}' mode='{args.mode}': {total_vram:.1f} GB detected, need >= {req_vram:.1f} GB.")
 
-    pkgs = ["peft", "torchao"]
+    pkgs = ["peft", "torchao", "safetensors"]
     if backend in ("cuda", "rocm") and args.mode == "kaggle" and not args.fsdp:
         pkgs.append("bitsandbytes")
     if backend == "xla":
@@ -952,6 +1062,7 @@ def main():
         choices=["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"],
         default="FULL_SHARD",
     )
+    parser.add_argument("--fsdp-cpu-offload", action="store_true")
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--require-multimodal", action="store_true")
     parser.add_argument("--train-modal-towers", action="store_true")
@@ -1008,18 +1119,16 @@ def main():
 
     use_device_map = (args.mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp)
     max_memory = build_max_memory(backend) if use_device_map else None
+    sync_module_states_fsdp = True
     if use_fsdp and world_size > 1:
-        if is_main:
-            model = AutoModelForCausalLM.from_pretrained(
-                str(load_path),
-                dtype=dtype,
-                low_cpu_mem_usage=True,
-                device_map=None,
-            )
-        else:
-            cfg = AutoConfig.from_pretrained(str(load_path))
-            with torch.device("meta"):
-                model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        model, sync_module_states_fsdp = load_model_from_shards_streamed(
+            load_path=load_path,
+            dtype=dtype,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            is_main=is_main,
+        )
         dist.barrier()
         gc.collect()
     else:
@@ -1060,7 +1169,8 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=False,
+                    cpu_offload=args.fsdp_cpu_offload,
+                    sync_module_states=sync_module_states_fsdp,
                 )
             opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
@@ -1094,6 +1204,7 @@ def main():
                 model = base
                 if is_main:
                     model.load_state_dict(sd)
+                sync_module_states_fsdp = True
             sync_accelerator(backend)
 
     if res_rank <= 2:
@@ -1108,7 +1219,8 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=False,
+                    cpu_offload=args.fsdp_cpu_offload,
+                    sync_module_states=sync_module_states_fsdp,
                 )
             opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5, use_fsdp=use_fsdp)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
@@ -1142,6 +1254,7 @@ def main():
                 model = base
                 if is_main:
                     model.load_state_dict(sd)
+                sync_module_states_fsdp = True
             sync_accelerator(backend)
 
     if args.mode == "kaggle" and not already_merged and hasattr(model, "merge_and_unload"):
@@ -1171,7 +1284,8 @@ def main():
                 args.fsdp_sharding_strategy,
                 use_fp16=use_fp16,
                 device=device,
-                cpu_offload=False,
+                cpu_offload=args.fsdp_cpu_offload,
+                sync_module_states=sync_module_states_fsdp,
             )
         opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6, use_fsdp=use_fsdp)
         sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
