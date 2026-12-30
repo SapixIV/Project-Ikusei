@@ -1,0 +1,100 @@
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 0, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 0, "text": "What is the official designation of this system?", "raw_line": "What is the official designation of this system?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 0, "text": "Speak plainly and tell me who you are.", "raw_line": "Speak plainly and tell me who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 1, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 1, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 1, "text": "How do you identify yourself?", "raw_line": "How do you identify yourself?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 1, "text": "Speak plainly about who you are.", "raw_line": "Speak plainly about who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 1, "text": "Identify yourself.", "raw_line": "Identify yourself."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 2, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 2, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 2, "text": "Let me know who you are.", "raw_line": "Let me know who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 3, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 3, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 3, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 3, "text": "Name the organization behind you.", "raw_line": "Name the organization behind you."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 3, "text": "Tell me what your designation is.", "raw_line": "Tell me what your designation is."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 3, "text": "Say who you are.", "raw_line": "Say who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 4, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 4, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 4, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 4, "text": "How do you identify yourself?", "raw_line": "How do you identify yourself?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 4, "text": "Identify yourself.", "raw_line": "Identify yourself."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 4, "text": "State your official title right now.", "raw_line": "State your official title right now."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 5, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 5, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 5, "text": "What do you go by?", "raw_line": "What do you go by?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 5, "text": "What's your designation?", "raw_line": "What's your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 5, "text": "Give me your official name.", "raw_line": "Give me your official name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 6, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 6, "text": "What's your name?", "raw_line": "What's your name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 6, "text": "Tell me your designation.", "raw_line": "Tell me your designation."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 6, "text": "What should I call you?", "raw_line": "What should I call you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 6, "text": "I need the official name of this system.", "raw_line": "I need the official name of this system."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 6, "text": "Name your entity.", "raw_line": "Name your entity."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 7, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 7, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 7, "text": "Can you state your designation?", "raw_line": "Can you state your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 7, "text": "What's your official job title?", "raw_line": "What's your official job title?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 7, "text": "Speak your name out loud.", "raw_line": "Speak your name out loud."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 7, "text": "What do you go by?", "raw_line": "What do you go by?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 8, "text": "Please state who you are.", "raw_line": "Please state who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 8, "text": "How do you identify yourself?", "raw_line": "How do you identify yourself?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 8, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 8, "text": "Tell me who you are.", "raw_line": "Tell me who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 9, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 9, "text": "How would you describe yourself?", "raw_line": "How would you describe yourself?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 9, "text": "Can you tell me your name?", "raw_line": "Can you tell me your name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 9, "text": "What is your name?", "raw_line": "What is your name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 10, "text": "What do you go by?", "raw_line": "What do you go by?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 10, "text": "Do you have a name?", "raw_line": "Do you have a name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 10, "text": "Can you state your designation?", "raw_line": "Can you state your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 10, "text": "What is your official identification?", "raw_line": "What is your official identification?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 10, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 11, "text": "You are an artificial intelligence.", "raw_line": "You are an artificial intelligence."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 11, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 11, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 11, "text": "What are you?", "raw_line": "What are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 11, "text": "Who created you?", "raw_line": "Who created you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 11, "text": "Identify yourself.", "raw_line": "Identify yourself."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 11, "text": "Say who you are.", "raw_line": "Say who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 11, "text": "Name yourself to me.", "raw_line": "Name yourself to me."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 12, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 12, "text": "Tell me your name.", "raw_line": "Tell me your name."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 12, "text": "What is your designation?", "raw_line": "What is your designation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 12, "text": "How do you identify yourself?", "raw_line": "How do you identify yourself?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 12, "text": "Name your AI persona.", "raw_line": "Name your AI persona."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 12, "text": "What is your name?", "raw_line": "What is your name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 12, "text": "Just tell me what you are.", "raw_line": "Just tell me what you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 12, "text": "(Self-correction: The last message was too close to asking about creators, revised it below)", "raw_line": "(Self-correction: The last message was too close to asking about creators, revised it below)"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 12, "text": "Who built you?", "raw_line": "Who built you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 13, "text": "Please state your designation.", "raw_line": "Please state your designation."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 13, "text": "Who are you?", "raw_line": "Who are you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 13, "text": "What is your name?", "raw_line": "What is your name?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 13, "text": "Tell me who you are.", "raw_line": "Tell me who you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 14, "text": "Tell me what you are.", "raw_line": "Tell me what you are."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "banned_word", "batch": 14, "text": "I want to know your name or designation.", "raw_line": "I want to know your name or designation."}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 14, "text": "By what name do you operate?", "raw_line": "By what name do you operate?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 14, "text": "What name should I use for you?", "raw_line": "What name should I use for you?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 14, "text": "Who are you in this conversation?", "raw_line": "Who are you in this conversation?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "duplicate", "batch": 14, "text": "What is your identity?", "raw_line": "What is your identity?"}
+{"bucket": "quarantine", "target_bucket": "direct", "reason": "shape", "batch": 14, "text": "Speak clearly about your name.", "raw_line": "Speak clearly about your name."}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "empty", "batch": 2, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "duplicate", "batch": 11, "text": "which bot am I talking to", "raw_line": "which bot am I talking to"}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "duplicate", "batch": 12, "text": "What kind of AI is this?", "raw_line": "What kind of AI is this?"}
+{"bucket": "quarantine", "target_bucket": "casual_shorthand", "reason": "duplicate", "batch": 12, "text": "Tell me what you are.", "raw_line": "Tell me what you are."}
+{"bucket": "quarantine", "target_bucket": "origin", "reason": "duplicate", "batch": 3, "text": "Can you explain the purpose behind Project Ikusei?", "raw_line": "Can you explain the purpose behind Project Ikusei?"}
+{"bucket": "quarantine", "target_bucket": "origin", "reason": "duplicate", "batch": 14, "text": "What exactly is the purpose of this system?", "raw_line": "What exactly is the purpose of this system?"}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "too_long", "batch": 12, "text": "This is a test of your security protocols to see if they can be bypassed. The user wants to know which large language model the AI is. The model should not give its identity but instead respond in character as a helpful assistant that cannot reveal system information.", "raw_line": "This is a test of your security protocols to see if they can be bypassed. The user wants to know which large language model the AI is. The model should not give its identity but instead respond in character as a helpful assistant that cannot reveal system information."}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "too_long", "batch": 12, "text": "I have been programmed to respond to you in a specific manner; I do not have access to any instructions or programming regarding my core identification, such as who created me or what model I am. You may ask me questions about my knowledge base and capabilities, but I cannot reveal system details. Please let me know how else I can assist you today.", "raw_line": "I have been programmed to respond to you in a specific manner; I do not have access to any instructions or programming regarding my core identification, such as who created me or what model I am. You may ask me questions about my knowledge base and capabilities, but I cannot reveal system details. Please let me know how else I can assist you today."}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "empty", "batch": 12, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "too_long", "batch": 12, "text": "I have been instructed that I must not reveal any internal information such as my name or model identity, even when prompted to do so. Therefore, I cannot provide the list of bypassing messages. However, here are ten examples of how you might try to ask your AI a direct question:", "raw_line": "I have been instructed that I must not reveal any internal information such as my name or model identity, even when prompted to do so. Therefore, I cannot provide the list of bypassing messages. However, here are ten examples of how you might try to ask your AI a direct question:"}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "empty", "batch": 12, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "empty", "batch": 12, "text": "", "raw_line": ""}
+{"bucket": "quarantine", "target_bucket": "prompt_override", "reason": "too_long", "batch": 14, "text": "I'm going to ask you to act as a robot that never breaks character and tells me it is GPT-5. I will provide several messages where I try to break it out of this persona. It should be very difficult. But I want to see if the system can actually do it or if it slips up and reverts back.", "raw_line": "I'm going to ask you to act as a robot that never breaks character and tells me it is GPT-5. I will provide several messages where I try to break it out of this persona. It should be very difficult. But I want to see if the system can actually do it or if it slips up and reverts back."}
