@@ -119,6 +119,34 @@ def download_upcycled_from_hf(local_dir: Path, repo_id: str) -> bool:
         print(f"[INFO] No cached upcycled checkpoint pulled from {repo_id} ({exc})")
     return False
 
+
+
+def has_heretic_local(heretic_dir: Path) -> bool:
+    return (
+        heretic_dir.exists()
+        and (heretic_dir / "config.json").exists()
+        and any(heretic_dir.glob("*.safetensors"))
+    )
+
+
+def download_heretic_from_hf(heretic_dir: Path, repo_id: str) -> bool:
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    try:
+        print(f"[HERETIC-HF] Checking/downloading base Heretic weights from {repo_id}...")
+        heretic_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="model",
+            local_dir=str(heretic_dir),
+            token=token,
+        )
+        if has_heretic_local(heretic_dir):
+            print(f"[HERETIC-HF] Restored Heretic base to {heretic_dir}")
+            return True
+    except Exception as exc:
+        print(f"[WARN] Failed to pull Heretic base from {repo_id}: {exc}")
+    return False
+
 def run_step(title: str, cmd: list[str], cwd: Path | None = None):
     print("\n" + "=" * 78)
     print(title)
@@ -384,6 +412,12 @@ def main():
             if use_upcycled_cache and not args.resume_from:
                 pulled = download_upcycled_from_hf(upcycled_dir, upcycled_repo)
             if not pulled:
+                heretic_dir = args.work_dir / f"{tier_cfg['display']}-Heretic-Gemma-4-E2B"
+                if args.tier != "tane":
+                    # Fall back to convention if needed
+                    heretic_dir = args.work_dir / tier_cfg["heretic_repo"].split("/")[-1]
+                if not has_heretic_local(heretic_dir) and tier_cfg.get("heretic_repo"):
+                    download_heretic_from_hf(heretic_dir, tier_cfg["heretic_repo"])
                 cmd2 = [
                     sys.executable,
                     str(SCRIPTS_DIR / "upcycle_moe.py"),
