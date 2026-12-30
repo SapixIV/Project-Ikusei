@@ -4,7 +4,9 @@ import math
 import shutil
 import sys
 from pathlib import Path
+
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 TIER_ARCH = {
@@ -62,12 +64,14 @@ TIER_ARCH = {
     },
 }
 
+
 def is_upcycled_ready(out_dir: Path) -> bool:
     return (
         out_dir.exists()
         and (out_dir / "ikusei_moe_config.json").exists()
         and any(out_dir.glob("*.safetensors"))
     )
+
 
 def preflight_check(tier: str, work_dir: Path) -> bool:
     spec = TIER_ARCH[tier]
@@ -98,7 +102,15 @@ def preflight_check(tier: str, work_dir: Path) -> bool:
         print("=" * 72)
         return False
     return True
-def slice_and_perturb_experts(weight: torch.Tensor, num_experts: int, expert_dim: int, is_down_proj: bool, gen: torch.Generator) -> list[torch.Tensor]:
+
+
+def slice_and_perturb_experts(
+    weight: torch.Tensor,
+    num_experts: int,
+    expert_dim: int,
+    is_down_proj: bool,
+    gen: torch.Generator,
+) -> list[torch.Tensor]:
     full_dim = weight.shape[1] if is_down_proj else weight.shape[0]
     experts = []
     for e in range(num_experts):
@@ -113,6 +125,33 @@ def slice_and_perturb_experts(weight: torch.Tensor, num_experts: int, expert_dim
         w_slice = (w_slice.float() + noise).to(weight.dtype)
         experts.append(w_slice)
     return experts
+
+
+def write_safetensors_index(out_dir: Path) -> Path | None:
+    shards = sorted(out_dir.glob("model-*.safetensors"))
+    if not shards:
+        return None
+
+    weight_map: dict[str, str] = {}
+    total_size = 0
+
+    for shard in shards:
+        total_size += shard.stat().st_size
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                if key in weight_map:
+                    raise ValueError(f"Duplicate tensor key '{key}' across shards in {out_dir}")
+                weight_map[key] = shard.name
+
+    index_payload = {
+        "metadata": {"total_size": total_size},
+        "weight_map": weight_map,
+    }
+    index_path = out_dir / "model.safetensors.index.json"
+    index_path.write_text(json.dumps(index_payload, indent=2), encoding="utf-8")
+    print(f"  Wrote {index_path.name} ({len(weight_map)} tensors across {len(shards)} shards)")
+    return index_path
+
 
 def upcycle_tier(tier: str, work_dir: Path):
     spec = TIER_ARCH[tier]
@@ -136,15 +175,18 @@ def upcycle_tier(tier: str, work_dir: Path):
     hf_cfg = json.loads((heretic_path / "config.json").read_text(encoding="utf-8"))
     text_cfg = hf_cfg.get("text_config", hf_cfg)
     text_cfg["enable_moe_block"] = True
+    text_cfg["num_experts"] = spec["num_routed_experts"]
     text_cfg["num_local_experts"] = spec["num_routed_experts"]
     text_cfg["top_k_experts"] = spec["num_experts_per_tok"]
     text_cfg["num_experts_per_tok"] = spec["num_experts_per_tok"]
     text_cfg["expert_intermediate_size"] = spec["expert_intermediate"]
+    if isinstance(hf_cfg.get("text_config"), dict):
+        hf_cfg["text_config"] = text_cfg
     (out_dir / "config.json").write_text(json.dumps(hf_cfg, indent=2), encoding="utf-8")
 
     gen = torch.Generator().manual_seed(42)
     shard_files = sorted(heretic_path.glob("*.safetensors"))
-    out_tensors = {}
+    out_tensors: dict[str, torch.Tensor] = {}
     shard_idx = 0
     bytes_in_shard = 0
     max_shard_bytes = 4_500_000_000
@@ -182,52 +224,4 @@ def upcycle_tier(tier: str, work_dir: Path):
                 layer_prefix = key.rsplit(".post_feedforward_layernorm.weight", 1)[0]
                 add_tensor(f"{layer_prefix}.post_feedforward_layernorm_1.weight", tensor.clone())
                 add_tensor(f"{layer_prefix}.post_feedforward_layernorm_2.weight", tensor.clone())
-                add_tensor(f"{layer_prefix}.pre_feedforward_layernorm_2.weight", tensor.clone())
-
-            if ".mlp.gate_proj.weight" in key or ".mlp.up_proj.weight" in key or ".mlp.down_proj.weight" in key:
-                proj_name = key.split(".mlp.")[-1]
-                layer_prefix = key.split(".mlp.")[0]
-
-                is_down = proj_name.startswith("down_proj")
-                expert_slices = slice_and_perturb_experts(
-                    tensor, spec["num_routed_experts"], spec["expert_intermediate"], is_down, gen
-                )
-                for e_idx, e_tensor in enumerate(expert_slices):
-                    add_tensor(f"{layer_prefix}.experts.{e_idx}.{proj_name}", e_tensor)
-
-                if proj_name == "gate_proj.weight":
-                    router_w = torch.randn(
-                        (spec["num_routed_experts"], spec["hidden_size"]),
-                        generator=gen,
-                        dtype=torch.float32,
-                    ) * (1.0 / math.sqrt(spec["hidden_size"]))
-                    add_tensor(f"{layer_prefix}.router.proj.weight", router_w.to(tensor.dtype))
-                    add_tensor(f"{layer_prefix}.router.scale", torch.ones(spec["hidden_size"], dtype=tensor.dtype))
-                    add_tensor(f"{layer_prefix}.router.per_expert_scale", torch.ones(spec["num_routed_experts"], dtype=tensor.dtype))
-
-    ref_dtype = embed_weight.dtype if embed_weight is not None else torch.bfloat16
-    for h_idx in range(spec["num_mtp_heads"]):
-        mtp_proj = torch.eye(spec["hidden_size"], dtype=torch.float32)
-        mtp_noise = torch.randn((spec["hidden_size"], spec["hidden_size"]), generator=gen) * 0.005
-        add_tensor(f"model.mtp_heads.{h_idx}.proj.weight", (mtp_proj + mtp_noise).to(ref_dtype))
-        add_tensor(f"model.mtp_heads.{h_idx}.norm.weight", torch.ones(spec["hidden_size"], dtype=ref_dtype))
-
-    flush_shard()
-
-    manifest = {
-        **spec,
-        "router_aux_loss_coef": 0.015,
-        "router_z_loss_coef": 0.001,
-        "mtp_loss_weight": 0.2,
-    }
-    (out_dir / "ikusei_moe_config.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[DONE] Native Gemma 4 MoE + MTP skeleton saved to {out_dir}")
-    return out_dir
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--tier", choices=TIER_ARCH.keys(), required=True)
-    parser.add_argument("--work-dir", type=Path, default=Path("./checkpoints"))
-    args = parser.parse_args()
-
-    upcycle_tier(args.tier, args.work_dir)
+                add_tensor(
