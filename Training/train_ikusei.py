@@ -626,13 +626,23 @@ def wrap_fsdp(
 
     try:
         wrapped = FSDP(model, **fsdp_kwargs)
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as exc:
         _release_memory(device)
+        already_wrapped = any(isinstance(m, FSDP) for m in model.modules())
+        if already_wrapped:
+            if rank == 0:
+                print(
+                    "[ERROR] FSDP wrap OOM after partial module wrapping; cannot retry in-place "
+                    "without nested FSDP wrapping. Free VRAM/RAM or pass --fsdp-cpu-offload.",
+                    flush=True,
+                )
+            raise
         if rank == 0:
             print(
                 "[WARN] FSDP wrap OOM on tight VRAM; retrying with SHARD_GRAD_OP/offload and no prefetch.",
                 flush=True,
             )
+        fsdp_kwargs["sharding_strategy"] = ShardingStrategy.SHARD_GRAD_OP
         fsdp_kwargs["backward_prefetch"] = None
         fsdp_kwargs["forward_prefetch"] = False
         fsdp_kwargs["cpu_offload"] = CPUOffload(offload_params=True)
