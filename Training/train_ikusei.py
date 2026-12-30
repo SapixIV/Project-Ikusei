@@ -64,6 +64,18 @@ BASE_REPO_BY_TIER = {
 PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
 
 
+def _mem_available_gib() -> float | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    kb = float(line.split()[1])
+                    return kb / (1024**2)
+    except Exception:
+        return None
+    return None
+
+
 @dataclass
 class ProcessorBundle:
     processor: object
@@ -429,6 +441,85 @@ def _assign_tensor_to_module(model: nn.Module, key: str, tensor: torch.Tensor, d
     return False
 
 
+def _broadcast_missing_tensors_from_owner(
+    model: nn.Module,
+    shards: list[Path],
+    dtype: torch.dtype,
+    rank: int,
+    world_size: int,
+    is_main: bool,
+):
+    """Ensure every rank has non-meta tensors for tied/shared weights or leftover keys
+    without duplicating all shards on all ranks at once."""
+    if world_size <= 1 or not dist.is_initialized():
+        return
+
+    # Collect all parameter/buffer names and check which ones are still meta on any rank.
+    named_params = dict(model.named_parameters())
+    named_buffers = dict(model.named_buffers())
+    all_names = list(named_params.keys()) + list(named_buffers.keys())
+
+    # Build a shard-owner map for keys present in shards.
+    key_to_owner: dict[str, int] = {}
+    for shard_idx, shard_path in enumerate(shards):
+        owner = shard_idx % world_size
+        with safe_open(shard_path, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                key_to_owner[k] = owner
+
+    for name in all_names:
+        is_param = name in named_params
+        obj = named_params[name] if is_param else named_buffers[name]
+        local_missing = 1 if obj.is_meta else 0
+        flags = [0 for _ in range(world_size)]
+        dist.all_gather_object(flags, local_missing)
+        if not any(flags):
+            continue
+
+        # Find a rank that actually has this tensor materialized.
+        src_rank = next((r for r, f in enumerate(flags) if f == 0), None)
+        if src_rank is None:
+            continue
+
+        if rank == src_rank:
+            t_cpu = obj.detach().to(device="cpu", dtype=dtype if obj.is_floating_point() else obj.dtype)
+            meta = (tuple(t_cpu.shape), str(t_cpu.dtype))
+        else:
+            t_cpu = None
+            meta = None
+
+        meta_list = [None for _ in range(world_size)]
+        dist.all_gather_object(meta_list, meta)
+        resolved_meta = meta_list[src_rank]
+        if resolved_meta is None:
+            continue
+
+        shape, dtype_str = resolved_meta
+        torch_dtype = getattr(torch, dtype_str.replace("torch.", ""), dtype)
+        if rank != src_rank:
+            t_cpu = torch.empty(shape, dtype=torch_dtype, device="cpu")
+
+        # Broadcast via a small GPU staging buffer if NCCL requires CUDA tensors.
+        stage = t_cpu.to(device=torch.cuda.current_device(), non_blocking=False)
+        dist.broadcast(stage, src=src_rank)
+        if rank != src_rank:
+            final_t = stage.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
+            if is_param:
+                parts = name.split(".")
+                mod = model
+                for p in parts[:-1]:
+                    mod = getattr(mod, p)
+                mod._parameters[parts[-1]] = nn.Parameter(final_t, requires_grad=obj.requires_grad)
+            else:
+                parts = name.split(".")
+                mod = model
+                for p in parts[:-1]:
+                    mod = getattr(mod, p)
+                mod._buffers[parts[-1]] = final_t
+        del stage, t_cpu
+        gc.collect()
+
+
 def load_model_from_shards_streamed(
     load_path: Path,
     dtype: torch.dtype,
@@ -436,35 +527,46 @@ def load_model_from_shards_streamed(
     rank: int,
     world_size: int,
     is_main: bool,
-) -> tuple[nn.Module, bool]:
-    """Stream safetensors shards one at a time onto CPU and populate all ranks without
-    a monolithic rank-0-to-rank-1 NCCL broadcast inside FSDP."""
+    mode: str = "kaggle",
+) -> tuple[nn.Module, bool, bool]:
+    """Fix 1: Disjoint shard loading per rank so host RAM isn't duplicated.
+    Fix 2: Clean fallback to from_pretrained + CPU offload if streaming leaves meta
+    tensors or host RAM drops below safe threshold.
+    Returns (model, sync_module_states_fsdp, force_cpu_offload)."""
     cfg = AutoConfig.from_pretrained(str(load_path))
     shards = _resolve_safetensors_shards(load_path)
-    if not shards:
+
+    avail_gib = _mem_available_gib()
+    if mode == "kaggle" and avail_gib is not None and avail_gib < 6.0:
         if is_main:
-            model = AutoModelForCausalLM.from_pretrained(
-                str(load_path),
-                dtype=dtype,
-                low_cpu_mem_usage=True,
-                device_map=None,
-            )
-        else:
-            with torch.device("meta"):
-                model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
-        return model, True
+            print(f"[WARN] Low host RAM ({avail_gib:.1f} GiB free); falling back to from_pretrained + CPUOffload.")
+        model = AutoModelForCausalLM.from_pretrained(
+            str(load_path),
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+            device_map=None,
+        )
+        return model, True, True
+
+    if not shards:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(load_path),
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+            device_map=None,
+        )
+        return model, True, (mode == "kaggle")
 
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
 
-    # All ranks stream shards sequentially from disk into CPU RAM, assigning only
-    # tensors present in the model and freeing each shard immediately.
-    # For 2 ranks, assigning identical CPU tensors locally avoids the 4.38 GiB
-    # NCCL coalesced broadcast spike during wrap_fsdp.
+    owned_indices = [i for i in range(len(shards)) if (i % world_size) == rank]
     assigned = 0
-    for shard_idx, shard_path in enumerate(shards):
-        if is_main and (shard_idx == 0 or (shard_idx + 1) % 2 == 0 or shard_idx + 1 == len(shards)):
-            print(f"[SHARD-LOAD] Streaming shard {shard_idx + 1}/{len(shards)}: {shard_path.name}")
+    for idx in owned_indices:
+        shard_path = shards[idx]
+        avail_gib = _mem_available_gib()
+        mem_str = f" (MemAvailable={avail_gib:.1f} GiB)" if avail_gib is not None else ""
+        print(f"[SHARD-LOAD r{rank}] Streaming shard {idx + 1}/{len(shards)}: {shard_path.name}{mem_str}")
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for key in f.keys():
                 tensor = f.get_tensor(key)
@@ -473,25 +575,48 @@ def load_model_from_shards_streamed(
                 del tensor
         gc.collect()
 
+    if dist.is_initialized():
+        dist.barrier()
+
+    _broadcast_missing_tensors_from_owner(
+        model=model,
+        shards=shards,
+        dtype=dtype,
+        rank=rank,
+        world_size=world_size,
+        is_main=is_main,
+    )
+
     if hasattr(model, "tie_weights"):
         try:
             model.tie_weights()
         except Exception:
             pass
 
-    remaining_meta = [
-        n for n, p in model.named_parameters() if p.is_meta
-    ] + [
+    remaining_meta = [n for n, p in model.named_parameters() if p.is_meta] + [
         n for n, b in model.named_buffers() if b.is_meta
     ]
     if remaining_meta:
         if is_main:
-            print(f"[WARN] {len(remaining_meta)} tensor(s) still on meta after shard stream; falling back to sync_module_states=True.")
-        return model, True
+            print(
+                f"[WARN] {len(remaining_meta)} tensor(s) still on meta after disjoint shard stream; "
+                f"falling back to low_cpu_mem_usage load + CPUOffload."
+            )
+        del model
+        gc.collect()
+        if dist.is_initialized():
+            dist.barrier()
+        model = AutoModelForCausalLM.from_pretrained(
+            str(load_path),
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+            device_map=None,
+        )
+        return model, True, True
 
     if is_main:
-        print(f"[SHARD-LOAD] Assigned {assigned} tensors from {len(shards)} shard(s); skipping full-model broadcast.")
-    return model, False
+        print(f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}); skipping full-model broadcast.")
+    return model, False, False
 
 
 def wrap_fsdp(
@@ -1120,15 +1245,19 @@ def main():
     use_device_map = (args.mode == "kaggle" and backend in ("cuda", "rocm") and not use_fsdp)
     max_memory = build_max_memory(backend) if use_device_map else None
     sync_module_states_fsdp = True
+    effective_cpu_offload = args.fsdp_cpu_offload
     if use_fsdp and world_size > 1:
-        model, sync_module_states_fsdp = load_model_from_shards_streamed(
+        model, sync_module_states_fsdp, force_offload = load_model_from_shards_streamed(
             load_path=load_path,
             dtype=dtype,
             device=device,
             rank=rank,
             world_size=world_size,
             is_main=is_main,
+            mode=args.mode,
         )
+        if force_offload:
+            effective_cpu_offload = True
         dist.barrier()
         gc.collect()
     else:
@@ -1169,7 +1298,7 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=args.fsdp_cpu_offload,
+                    cpu_offload=effective_cpu_offload,
                     sync_module_states=sync_module_states_fsdp,
                 )
             opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
@@ -1219,7 +1348,7 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=args.fsdp_cpu_offload,
+                    cpu_offload=effective_cpu_offload,
                     sync_module_states=sync_module_states_fsdp,
                 )
             opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5, use_fsdp=use_fsdp)
@@ -1284,7 +1413,7 @@ def main():
                 args.fsdp_sharding_strategy,
                 use_fp16=use_fp16,
                 device=device,
-                cpu_offload=args.fsdp_cpu_offload,
+                cpu_offload=effective_cpu_offload,
                 sync_module_states=sync_module_states_fsdp,
             )
         opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6, use_fsdp=use_fsdp)
