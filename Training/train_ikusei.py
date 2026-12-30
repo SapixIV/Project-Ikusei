@@ -1048,8 +1048,6 @@ def main():
     res_tokens = int(resume_state.get("tokens_in_phase", 0))
     already_merged = bool(resume_state.get("merged_lora", False))
 
-    cpu_offload_kaggle = args.mode == "kaggle"
-
     if res_rank <= 1:
         p1_start = res_tokens if res_rank == 1 else 0
         if p1_start < 20_000_000:
@@ -1062,7 +1060,7 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=cpu_offload_kaggle,
+                    cpu_offload=False,
                 )
             opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
@@ -1110,7 +1108,7 @@ def main():
                     args.fsdp_sharding_strategy,
                     use_fp16=use_fp16,
                     device=device,
-                    cpu_offload=cpu_offload_kaggle,
+                    cpu_offload=False,
                 )
             opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5, use_fsdp=use_fsdp)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
@@ -1173,7 +1171,7 @@ def main():
                 args.fsdp_sharding_strategy,
                 use_fp16=use_fp16,
                 device=device,
-                cpu_offload=cpu_offload_kaggle,
+                cpu_offload=False,
             )
         opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6, use_fsdp=use_fsdp)
         sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
