@@ -472,9 +472,10 @@ def _broadcast_missing_tensors_from_owner(
     rank: int,
     world_size: int,
     is_main: bool,
+    max_meta_keys: int = 64,
 ):
     """Ensure every rank has non-meta tensors for tied/shared weights or leftover keys
-    without running per-tensor all_gather_object across all parameters."""
+    without running per-tensor all_gather_object across large meta-key sets."""
     if world_size <= 1 or not dist.is_initialized():
         return
 
@@ -499,6 +500,14 @@ def _broadcast_missing_tensors_from_owner(
 
     if not union_meta:
         _log_mem_breadcrumb("missing-tensor-sync skipped (0 meta keys across ranks)", rank, is_main=is_main)
+        return
+
+    if len(union_meta) > max_meta_keys:
+        _log_mem_breadcrumb(
+            f"missing-tensor-sync skipped ({len(union_meta)} meta keys > {max_meta_keys} cap; triggering fallback)",
+            rank,
+            is_main=is_main,
+        )
         return
 
     _log_mem_breadcrumb(f"missing-tensor-sync start ({len(union_meta)} meta keys)", rank, is_main=is_main)
@@ -613,6 +622,12 @@ def load_model_from_shards_streamed(
                 del tensor
         gc.collect()
 
+    if hasattr(model, "tie_weights"):
+        try:
+            model.tie_weights()
+        except Exception:
+            pass
+
     _log_mem_breadcrumb("pre-barrier after disjoint shard load", rank, is_main=is_main)
     if dist.is_initialized():
         dist.barrier()
@@ -623,6 +638,7 @@ def load_model_from_shards_streamed(
         rank=rank,
         world_size=world_size,
         is_main=is_main,
+        max_meta_keys=64,
     )
 
     if hasattr(model, "tie_weights"):
