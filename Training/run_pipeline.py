@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, snapshot_download
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 DEFAULT_LLAMACPP_REPO = "https://github.com/SapixIV/llama.cpp.git"
@@ -66,6 +66,58 @@ def has_safetensors(directory: Path) -> bool:
 def has_gguf(directory: Path) -> bool:
     return directory.exists() and any(directory.glob("*.gguf"))
 
+
+
+def get_upcycled_repo_id(args, tier_cfg: dict) -> str:
+    if getattr(args, "upcycled_repo", None):
+        return args.upcycled_repo
+    return f"{args.hf_org}/{tier_cfg['upcycled_dir']}"
+
+
+def hf_repo_has_safetensors(api: HfApi, repo_id: str) -> bool:
+    try:
+        info = api.repo_info(repo_id=repo_id, repo_type="model")
+        siblings = getattr(info, "siblings", None) or []
+        return any((s.rfilename or "").endswith(".safetensors") for s in siblings)
+    except Exception:
+        return False
+
+
+def sync_upcycled_to_hf(local_dir: Path, repo_id: str, private: bool = True) -> bool:
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    api = HfApi(token=token)
+    try:
+        api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
+        api.upload_folder(
+            folder_path=str(local_dir),
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=f"Sync upcycled MoE skeleton ({local_dir.name})",
+        )
+        print(f"[UPCYCLE-HF] Uploaded {local_dir} -> {repo_id}")
+        return True
+    except Exception as exc:
+        print(f"[WARN] Failed to upload upcycled checkpoint to {repo_id}: {exc}")
+        return False
+
+
+def download_upcycled_from_hf(local_dir: Path, repo_id: str) -> bool:
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    try:
+        print(f"[UPCYCLE-HF] Checking/downloading cached upcycled skeleton from {repo_id}...")
+        local_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="model",
+            local_dir=str(local_dir),
+            token=token,
+        )
+        if has_safetensors(local_dir):
+            print(f"[UPCYCLE-HF] Restored upcycled skeleton to {local_dir}")
+            return True
+    except Exception as exc:
+        print(f"[INFO] No cached upcycled checkpoint pulled from {repo_id} ({exc})")
+    return False
 
 def run_step(title: str, cmd: list[str], cwd: Path | None = None):
     print("\n" + "=" * 78)
@@ -271,6 +323,8 @@ def main():
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--skip-gguf", action="store_true")
     parser.add_argument("--skip-upload", action="store_true")
+    parser.add_argument("--upcycled-repo", type=str, default=None, help="HF model repo ID for caching/reusing Stage 2 upcycled skeleton")
+    parser.add_argument("--no-upcycled-cache", action="store_true", help="Disable checking/uploading the HF upcycled skeleton repo")
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID for Stage 3")
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with latest Stage 3 checkpoint")
@@ -315,18 +369,30 @@ def main():
         ]
         run_step("STAGE 1/5: Heretic Base Preparation", cmd1)
 
-    # Stage 2: Sparse MoE upcycling
+    # Stage 2: Sparse MoE upcycling (with HF cache check + upload)
+    upcycled_repo = get_upcycled_repo_id(args, tier_cfg)
+    use_upcycled_cache = not args.no_upcycled_cache
     if args.stage <= 2 and not has_safetensors(final_model_dir):
         if has_safetensors(upcycled_dir):
             print(f"\n[SKIP] Stage 2 upcycled model already exists at: {upcycled_dir}")
+            if use_upcycled_cache and not args.skip_upload:
+                api = HfApi(token=os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"))
+                if not hf_repo_has_safetensors(api, upcycled_repo):
+                    sync_upcycled_to_hf(upcycled_dir, upcycled_repo)
         else:
-            cmd2 = [
-                sys.executable,
-                str(SCRIPTS_DIR / "upcycle_moe.py"),
-                "--tier", args.tier,
-                "--work-dir", str(args.work_dir),
-            ]
-            run_step("STAGE 2/5: Sparse MoE + MTP Upcycling", cmd2)
+            pulled = False
+            if use_upcycled_cache and not args.resume_from:
+                pulled = download_upcycled_from_hf(upcycled_dir, upcycled_repo)
+            if not pulled:
+                cmd2 = [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "upcycle_moe.py"),
+                    "--tier", args.tier,
+                    "--work-dir", str(args.work_dir),
+                ]
+                run_step("STAGE 2/5: Sparse MoE + MTP Upcycling", cmd2)
+                if use_upcycled_cache and not args.skip_upload and has_safetensors(upcycled_dir):
+                    sync_upcycled_to_hf(upcycled_dir, upcycled_repo)
 
     # Stage 3: MoE training, 4-bit QAT & verification
     if args.stage <= 3:
