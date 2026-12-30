@@ -76,6 +76,13 @@ def _mem_available_gib() -> float | None:
     return None
 
 
+def _log_mem_breadcrumb(stage: str, rank: int, is_main: bool = True):
+    avail = _mem_available_gib()
+    mem_str = f"{avail:.1f} GiB" if avail is not None else "unknown"
+    if is_main or (avail is not None and avail < 16.0):
+        print(f"[MEM r{rank}] {stage}: MemAvailable={mem_str}", flush=True)
+
+
 @dataclass
 class ProcessorBundle:
     processor: object
@@ -443,31 +450,42 @@ def _assign_tensor_to_module(model: nn.Module, key: str, tensor: torch.Tensor, d
 
 def _broadcast_missing_tensors_from_owner(
     model: nn.Module,
-    shards: list[Path],
     dtype: torch.dtype,
     rank: int,
     world_size: int,
     is_main: bool,
 ):
     """Ensure every rank has non-meta tensors for tied/shared weights or leftover keys
-    without duplicating all shards on all ranks at once."""
+    without running per-tensor all_gather_object across all parameters."""
     if world_size <= 1 or not dist.is_initialized():
         return
 
-    # Collect all parameter/buffer names and check which ones are still meta on any rank.
     named_params = dict(model.named_parameters())
     named_buffers = dict(model.named_buffers())
-    all_names = list(named_params.keys()) + list(named_buffers.keys())
 
-    # Build a shard-owner map for keys present in shards.
-    key_to_owner: dict[str, int] = {}
-    for shard_idx, shard_path in enumerate(shards):
-        owner = shard_idx % world_size
-        with safe_open(shard_path, framework="pt", device="cpu") as f:
-            for k in f.keys():
-                key_to_owner[k] = owner
+    local_meta = [n for n, p in named_params.items() if p.is_meta] + [
+        n for n, b in named_buffers.items() if b.is_meta
+    ]
+    gathered_meta = [None for _ in range(world_size)]
+    dist.all_gather_object(gathered_meta, local_meta)
 
-    for name in all_names:
+    union_meta: list[str] = []
+    seen = set()
+    for rank_list in gathered_meta:
+        if not rank_list:
+            continue
+        for name in rank_list:
+            if name not in seen and (name in named_params or name in named_buffers):
+                seen.add(name)
+                union_meta.append(name)
+
+    if not union_meta:
+        _log_mem_breadcrumb("missing-tensor-sync skipped (0 meta keys across ranks)", rank, is_main=is_main)
+        return
+
+    _log_mem_breadcrumb(f"missing-tensor-sync start ({len(union_meta)} meta keys)", rank, is_main=is_main)
+
+    for name in union_meta:
         is_param = name in named_params
         obj = named_params[name] if is_param else named_buffers[name]
         local_missing = 1 if obj.is_meta else 0
@@ -476,7 +494,6 @@ def _broadcast_missing_tensors_from_owner(
         if not any(flags):
             continue
 
-        # Find a rank that actually has this tensor materialized.
         src_rank = next((r for r, f in enumerate(flags) if f == 0), None)
         if src_rank is None:
             continue
@@ -499,25 +516,22 @@ def _broadcast_missing_tensors_from_owner(
         if rank != src_rank:
             t_cpu = torch.empty(shape, dtype=torch_dtype, device="cpu")
 
-        # Broadcast via a small GPU staging buffer if NCCL requires CUDA tensors.
         stage = t_cpu.to(device=torch.cuda.current_device(), non_blocking=False)
         dist.broadcast(stage, src=src_rank)
         if rank != src_rank:
             final_t = stage.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
+            parts = name.split(".")
+            mod = model
+            for p in parts[:-1]:
+                mod = getattr(mod, p)
             if is_param:
-                parts = name.split(".")
-                mod = model
-                for p in parts[:-1]:
-                    mod = getattr(mod, p)
                 mod._parameters[parts[-1]] = nn.Parameter(final_t, requires_grad=obj.requires_grad)
             else:
-                parts = name.split(".")
-                mod = model
-                for p in parts[:-1]:
-                    mod = getattr(mod, p)
                 mod._buffers[parts[-1]] = final_t
         del stage, t_cpu
         gc.collect()
+
+    _log_mem_breadcrumb("missing-tensor-sync complete", rank, is_main=is_main)
 
 
 def load_model_from_shards_streamed(
@@ -529,9 +543,8 @@ def load_model_from_shards_streamed(
     is_main: bool,
     mode: str = "kaggle",
 ) -> tuple[nn.Module, bool, bool]:
-    """Fix 1: Disjoint shard loading per rank so host RAM isn't duplicated.
-    Fix 2: Clean fallback to from_pretrained + CPU offload if streaming leaves meta
-    tensors or host RAM drops below safe threshold.
+    """Disjoint shard loading per rank with post-stream RAM guard and clean fallback
+    to low_cpu_mem_usage + FSDP CPUOffload.
     Returns (model, sync_module_states_fsdp, force_cpu_offload)."""
     cfg = AutoConfig.from_pretrained(str(load_path))
     shards = _resolve_safetensors_shards(load_path)
@@ -566,7 +579,7 @@ def load_model_from_shards_streamed(
         shard_path = shards[idx]
         avail_gib = _mem_available_gib()
         mem_str = f" (MemAvailable={avail_gib:.1f} GiB)" if avail_gib is not None else ""
-        print(f"[SHARD-LOAD r{rank}] Streaming shard {idx + 1}/{len(shards)}: {shard_path.name}{mem_str}")
+        print(f"[SHARD-LOAD r{rank}] Streaming shard {idx + 1}/{len(shards)}: {shard_path.name}{mem_str}", flush=True)
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for key in f.keys():
                 tensor = f.get_tensor(key)
@@ -575,12 +588,12 @@ def load_model_from_shards_streamed(
                 del tensor
         gc.collect()
 
+    _log_mem_breadcrumb("pre-barrier after disjoint shard load", rank, is_main=is_main)
     if dist.is_initialized():
         dist.barrier()
 
     _broadcast_missing_tensors_from_owner(
         model=model,
-        shards=shards,
         dtype=dtype,
         rank=rank,
         world_size=world_size,
@@ -600,7 +613,8 @@ def load_model_from_shards_streamed(
         if is_main:
             print(
                 f"[WARN] {len(remaining_meta)} tensor(s) still on meta after disjoint shard stream; "
-                f"falling back to low_cpu_mem_usage load + CPUOffload."
+                f"falling back to low_cpu_mem_usage load + CPUOffload.",
+                flush=True,
             )
         del model
         gc.collect()
@@ -614,9 +628,22 @@ def load_model_from_shards_streamed(
         )
         return model, True, True
 
+    post_avail = _mem_available_gib()
+    force_offload = bool(mode == "kaggle" and post_avail is not None and post_avail < 16.0)
+    if force_offload and is_main:
+        print(
+            f"[WARN] Post-stream MemAvailable={post_avail:.1f} GiB (< 16.0 GiB); "
+            f"enabling FSDP CPUOffload fallback for Kaggle safety.",
+            flush=True,
+        )
+
     if is_main:
-        print(f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}); skipping full-model broadcast.")
-    return model, False, False
+        print(
+            f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}); "
+            f"skipping full-model broadcast (cpu_offload={force_offload}).",
+            flush=True,
+        )
+    return model, False, force_offload
 
 
 def wrap_fsdp(
@@ -661,6 +688,13 @@ def wrap_fsdp(
 
     has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
     offload = CPUOffload(offload_params=True) if cpu_offload else None
+
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    _log_mem_breadcrumb(
+        f"pre-wrap_fsdp (strategy={strategy_name}, offload={cpu_offload}, sync={sync_module_states or has_meta})",
+        rank,
+        is_main=(rank == 0),
+    )
 
     wrapped = FSDP(
         model,
