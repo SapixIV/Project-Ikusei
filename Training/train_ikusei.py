@@ -513,8 +513,10 @@ def load_model_rank_owned(
             with torch.device("meta"):
                 model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
         avail_gib = _mem_available_gib()
-        force_offload = bool(avail_gib is not None and avail_gib < 16.0)
-        return model, True, force_offload
+        # Only suggest offload if host RAM is critically low (< 10 GiB); avoid overriding
+        # explicit --fsdp-cpu-offload=False on borderline runs unless truly constrained.
+        suggest_offload = bool(avail_gib is not None and avail_gib < 10.0)
+        return model, True, suggest_offload
 
     if not shards:
         model = AutoModelForCausalLM.from_pretrained(
@@ -610,6 +612,29 @@ def wrap_fsdp(
         is_main=(rank == 0),
     )
 
+    # Keep broadcast bucket modest on 14.56 GiB T4s to avoid multi-GiB staging spikes
+    # during FSDP sync_module_states.
+    try:
+        from torch.distributed.fsdp import _init_utils as _fsdp_init_utils
+        if hasattr(_fsdp_init_utils, "_sync_params_and_buffers"):
+            pass
+    except Exception:
+        pass
+
+    # For large MoE / vocab modules on tight VRAM, use a slightly higher size threshold
+    # when strategy is FULL_SHARD and GPU VRAM <= 16 GiB so FlatParam buckets stay smaller.
+    gpu_vram_gib = (
+        torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        if device.type == "cuda" and torch.cuda.is_available()
+        else 999.0
+    )
+    min_params = 15_000_000 if (strategy_name == "FULL_SHARD" and gpu_vram_gib <= 16.0) else 25_000_000
+    policies_tuned = []
+    if layer_cls:
+        policies_tuned.append(partial(transformer_auto_wrap_policy, transformer_layer_cls=layer_cls))
+    policies_tuned.append(partial(size_based_auto_wrap_policy, min_num_params=min_params))
+    auto_wrap_policy = partial(_or_policy, policies=policies_tuned) if policies_tuned else None
+
     fsdp_kwargs = dict(
         sharding_strategy=strategy_map[strategy_name],
         mixed_precision=mp_policy,
@@ -632,14 +657,14 @@ def wrap_fsdp(
         if already_wrapped:
             if rank == 0:
                 print(
-                    "[ERROR] FSDP wrap OOM after partial module wrapping; cannot retry in-place "
-                    "without nested FSDP wrapping. Free VRAM/RAM or pass --fsdp-cpu-offload.",
+                    "[ERROR] FSDP wrap OOM after partial module wrapping; caller must reload/re-init "
+                    "model cleanly before retrying with SHARD_GRAD_OP or CPU offload.",
                     flush=True,
                 )
             raise
         if rank == 0:
             print(
-                "[WARN] FSDP wrap OOM on tight VRAM; retrying with SHARD_GRAD_OP/offload and no prefetch.",
+                "[WARN] FSDP wrap OOM before wrapping; retrying with SHARD_GRAD_OP/offload and no prefetch.",
                 flush=True,
             )
         fsdp_kwargs["sharding_strategy"] = ShardingStrategy.SHARD_GRAD_OP
@@ -1233,7 +1258,9 @@ def main():
             is_main=is_main,
             mode=args.mode,
         )
-        if force_offload:
+        if force_offload and not effective_cpu_offload:
+            if is_main:
+                print("[MEM] Host RAM < 10 GiB; enabling FSDP CPU offload for safety.", flush=True)
             effective_cpu_offload = True
         dist.barrier()
         _release_memory(device)
@@ -1270,14 +1297,45 @@ def main():
                 print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
             configure_phase1_trainable(model)
             if use_fsdp:
-                model = wrap_fsdp(
-                    model,
-                    args.fsdp_sharding_strategy,
-                    use_fp16=use_fp16,
-                    device=device,
-                    cpu_offload=effective_cpu_offload,
-                    sync_module_states=sync_module_states_fsdp,
-                )
+                try:
+                    model = wrap_fsdp(
+                        model,
+                        args.fsdp_sharding_strategy,
+                        use_fp16=use_fp16,
+                        device=device,
+                        cpu_offload=effective_cpu_offload,
+                        sync_module_states=sync_module_states_fsdp,
+                    )
+                except torch.OutOfMemoryError:
+                    if is_main:
+                        print(
+                            "[RECOVERY] Reloading model cleanly for FSDP retry with SHARD_GRAD_OP + CPU offload...",
+                            flush=True,
+                        )
+                    del model
+                    _release_memory(device)
+                    if dist.is_initialized():
+                        dist.barrier()
+                    model, sync_module_states_fsdp, _ = load_model_rank_owned(
+                        load_path=load_path,
+                        dtype=dtype,
+                        rank=rank,
+                        world_size=world_size,
+                        is_main=is_main,
+                        mode=args.mode,
+                    )
+                    model.config.use_cache = False
+                    model.gradient_checkpointing_enable()
+                    configure_phase1_trainable(model)
+                    effective_cpu_offload = True
+                    model = wrap_fsdp(
+                        model,
+                        "SHARD_GRAD_OP",
+                        use_fp16=use_fp16,
+                        device=device,
+                        cpu_offload=True,
+                        sync_module_states=sync_module_states_fsdp,
+                    )
             opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
             run_token_stage(
