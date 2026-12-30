@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -19,6 +20,7 @@ import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from PIL import Image
 from torch.distributed.fsdp import (
+    CPUOffload,
     FullStateDictConfig,
     FullyShardedDataParallel as FSDP,
     MixedPrecision,
@@ -26,6 +28,7 @@ from torch.distributed.fsdp import (
     StateDictType,
 )
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from torch.utils.data import DataLoader, IterableDataset
 from tqdm import tqdm
 from transformers import (
@@ -382,7 +385,13 @@ def build_max_memory(backend: str, reserve_gib: float = 1.5) -> dict | None:
     return max_mem
 
 
-def wrap_fsdp(model: nn.Module, strategy_name: str, use_fp16: bool, device: torch.device) -> FSDP:
+def wrap_fsdp(
+    model: nn.Module,
+    strategy_name: str,
+    use_fp16: bool,
+    device: torch.device,
+    cpu_offload: bool = False,
+) -> FSDP:
     strategy_map = {
         "FULL_SHARD": ShardingStrategy.FULL_SHARD,
         "SHARD_GRAD_OP": ShardingStrategy.SHARD_GRAD_OP,
@@ -395,20 +404,45 @@ def wrap_fsdp(model: nn.Module, strategy_name: str, use_fp16: bool, device: torc
         buffer_dtype=param_dtype,
     )
 
+    layer_cls = set()
+    for _, mod in model.named_modules():
+        cls_name = type(mod).__name__
+        if cls_name in {
+            "Gemma4DecoderLayer",
+            "Gemma4TextDecoderLayer",
+            "Gemma4VisionLayer",
+            "Gemma4TextExperts",
+        }:
+            layer_cls.add(type(mod))
+
+    auto_wrap_policy = (
+        partial(transformer_auto_wrap_policy, transformer_layer_cls=layer_cls)
+        if layer_cls
+        else None
+    )
+
     def _meta_init_fn(module: nn.Module) -> None:
         module.to_empty(device=device, recurse=False)
 
     has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
-    return FSDP(
+    offload = CPUOffload(offload_params=True) if cpu_offload else None
+
+    wrapped = FSDP(
         model,
         sharding_strategy=strategy_map[strategy_name],
         mixed_precision=mp_policy,
+        auto_wrap_policy=auto_wrap_policy,
+        cpu_offload=offload,
         device_id=device,
         param_init_fn=_meta_init_fn if has_meta else None,
         use_orig_params=True,
         sync_module_states=True,
         limit_all_gathers=True,
     )
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return wrapped
 
 
 def preflight_check(args, is_main: bool = True) -> bool:
@@ -1014,6 +1048,8 @@ def main():
     res_tokens = int(resume_state.get("tokens_in_phase", 0))
     already_merged = bool(resume_state.get("merged_lora", False))
 
+    cpu_offload_kaggle = args.mode == "kaggle"
+
     if res_rank <= 1:
         p1_start = res_tokens if res_rank == 1 else 0
         if p1_start < 20_000_000:
@@ -1021,7 +1057,13 @@ def main():
                 print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
             configure_phase1_trainable(model)
             if use_fsdp:
-                model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+                model = wrap_fsdp(
+                    model,
+                    args.fsdp_sharding_strategy,
+                    use_fp16=use_fp16,
+                    device=device,
+                    cpu_offload=cpu_offload_kaggle,
+                )
             opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0, use_fsdp=use_fsdp)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
             run_token_stage(
@@ -1063,7 +1105,13 @@ def main():
                 print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
             model = configure_phase2_trainable(model, args.mode, train_modal_towers=args.train_modal_towers)
             if use_fsdp:
-                model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+                model = wrap_fsdp(
+                    model,
+                    args.fsdp_sharding_strategy,
+                    use_fp16=use_fp16,
+                    device=device,
+                    cpu_offload=cpu_offload_kaggle,
+                )
             opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5, use_fsdp=use_fsdp)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
             run_token_stage(
@@ -1120,7 +1168,13 @@ def main():
                 p.requires_grad = True
 
         if use_fsdp:
-            model = wrap_fsdp(model, args.fsdp_sharding_strategy, use_fp16=use_fp16, device=device)
+            model = wrap_fsdp(
+                model,
+                args.fsdp_sharding_strategy,
+                use_fp16=use_fp16,
+                device=device,
+                cpu_offload=cpu_offload_kaggle,
+            )
         opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6, use_fsdp=use_fsdp)
         sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
         run_token_stage(
