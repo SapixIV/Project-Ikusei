@@ -466,134 +466,41 @@ def _assign_tensor_to_module(model: nn.Module, key: str, tensor: torch.Tensor, d
     return False
 
 
-def _broadcast_missing_tensors_from_owner(
-    model: nn.Module,
-    dtype: torch.dtype,
-    rank: int,
-    world_size: int,
-    is_main: bool,
-    max_meta_keys: int = 64,
-):
-    """Ensure every rank has non-meta tensors for tied/shared weights or leftover keys
-    without running per-tensor all_gather_object across large meta-key sets."""
-    if world_size <= 1 or not dist.is_initialized():
-        return
-
-    named_params = dict(model.named_parameters())
-    named_buffers = dict(model.named_buffers())
-
-    local_meta = [n for n, p in named_params.items() if p.is_meta] + [
-        n for n, b in named_buffers.items() if b.is_meta
-    ]
-    gathered_meta = [None for _ in range(world_size)]
-    dist.all_gather_object(gathered_meta, local_meta)
-
-    union_meta: list[str] = []
-    seen = set()
-    for rank_list in gathered_meta:
-        if not rank_list:
-            continue
-        for name in rank_list:
-            if name not in seen and (name in named_params or name in named_buffers):
-                seen.add(name)
-                union_meta.append(name)
-
-    if not union_meta:
-        _log_mem_breadcrumb("missing-tensor-sync skipped (0 meta keys across ranks)", rank, is_main=is_main)
-        return
-
-    if len(union_meta) > max_meta_keys:
-        _log_mem_breadcrumb(
-            f"missing-tensor-sync skipped ({len(union_meta)} meta keys > {max_meta_keys} cap; triggering fallback)",
-            rank,
-            is_main=is_main,
-        )
-        return
-
-    _log_mem_breadcrumb(f"missing-tensor-sync start ({len(union_meta)} meta keys)", rank, is_main=is_main)
-
-    use_cuda_stage = dist.get_backend() == "nccl" and torch.cuda.is_available()
-    for name in union_meta:
-        is_param = name in named_params
-        obj = named_params[name] if is_param else named_buffers[name]
-        local_missing = 1 if obj.is_meta else 0
-        flags = [0 for _ in range(world_size)]
-        dist.all_gather_object(flags, local_missing)
-        if not any(flags):
-            continue
-
-        src_rank = next((r for r, f in enumerate(flags) if f == 0), None)
-        if src_rank is None:
-            continue
-
-        if rank == src_rank:
-            t_cpu = obj.detach().to(device="cpu", dtype=dtype if obj.is_floating_point() else obj.dtype)
-            meta = (tuple(t_cpu.shape), str(t_cpu.dtype))
-        else:
-            t_cpu = None
-            meta = None
-
-        meta_list = [None for _ in range(world_size)]
-        dist.all_gather_object(meta_list, meta)
-        resolved_meta = meta_list[src_rank]
-        if resolved_meta is None:
-            continue
-
-        shape, dtype_str = resolved_meta
-        torch_dtype = getattr(torch, dtype_str.replace("torch.", ""), dtype)
-        if rank != src_rank:
-            t_cpu = torch.empty(shape, dtype=torch_dtype, device="cpu")
-
-        if use_cuda_stage:
-            stage = t_cpu.to(device=torch.cuda.current_device(), non_blocking=False)
-            dist.broadcast(stage, src=src_rank)
-            final_t = stage.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
-            del stage
-        else:
-            dist.broadcast(t_cpu, src=src_rank)
-            final_t = t_cpu.to(device="cpu", dtype=dtype if obj.is_floating_point() else torch_dtype)
-
-        if rank != src_rank:
-            parts = name.split(".")
-            mod = model
-            for p in parts[:-1]:
-                mod = getattr(mod, p)
-            if is_param:
-                mod._parameters[parts[-1]] = nn.Parameter(final_t, requires_grad=obj.requires_grad)
-            else:
-                mod._buffers[parts[-1]] = final_t
-        del t_cpu
-        gc.collect()
-
-    _log_mem_breadcrumb("missing-tensor-sync complete", rank, is_main=is_main)
-
-
-def load_model_from_shards_streamed(
+def load_model_rank_owned(
     load_path: Path,
     dtype: torch.dtype,
-    device: torch.device,
     rank: int,
     world_size: int,
     is_main: bool,
     mode: str = "kaggle",
 ) -> tuple[nn.Module, bool, bool]:
-    """Disjoint shard loading per rank with post-stream RAM guard and clean fallback
-    to low_cpu_mem_usage + FSDP CPUOffload.
-    Returns (model, sync_module_states_fsdp, force_cpu_offload)."""
+    """Rank-owned loading for FSDP:
+    - In `kaggle` mode with `world_size > 1`, rank 0 loads the model once on CPU
+      (low_cpu_mem_usage=True), while non-zero ranks instantiate a `meta` skeleton.
+      FSDP then syncs module states from rank 0 without duplicating shard reads or
+      running per-tensor all_gather_object across ranks.
+    - In non-kaggle mode, falls back to disjoint shard streaming per rank.
+    Returns (model, sync_module_states_fsdp, force_cpu_offload).
+    """
     cfg = AutoConfig.from_pretrained(str(load_path))
     shards = _resolve_safetensors_shards(load_path)
 
-    avail_gib = _mem_available_gib()
-    if mode == "kaggle" and avail_gib is not None and avail_gib < 6.0:
+    if mode == "kaggle" and world_size > 1:
         if is_main:
-            print(f"[WARN] Low host RAM ({avail_gib:.1f} GiB free); falling back to from_pretrained + CPUOffload.")
-        model = AutoModelForCausalLM.from_pretrained(
-            str(load_path),
-            dtype=dtype,
-            low_cpu_mem_usage=True,
-            device_map=None,
-        )
-        return model, True, True
+            _log_mem_breadcrumb("rank-0 load start (kaggle rank-owned)", rank, is_main=True)
+            model = AutoModelForCausalLM.from_pretrained(
+                str(load_path),
+                dtype=dtype,
+                low_cpu_mem_usage=True,
+                device_map=None,
+            )
+            _log_mem_breadcrumb("rank-0 load complete", rank, is_main=True)
+        else:
+            with torch.device("meta"):
+                model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        avail_gib = _mem_available_gib()
+        force_offload = bool(avail_gib is not None and avail_gib < 16.0)
+        return model, True, force_offload
 
     if not shards:
         model = AutoModelForCausalLM.from_pretrained(
@@ -602,7 +509,7 @@ def load_model_from_shards_streamed(
             low_cpu_mem_usage=True,
             device_map=None,
         )
-        return model, True, (mode == "kaggle")
+        return model, True, False
 
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
@@ -611,9 +518,6 @@ def load_model_from_shards_streamed(
     assigned = 0
     for idx in owned_indices:
         shard_path = shards[idx]
-        avail_gib = _mem_available_gib()
-        mem_str = f" (MemAvailable={avail_gib:.1f} GiB)" if avail_gib is not None else ""
-        print(f"[SHARD-LOAD r{rank}] Streaming shard {idx + 1}/{len(shards)}: {shard_path.name}{mem_str}", flush=True)
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for key in f.keys():
                 tensor = f.get_tensor(key)
@@ -628,63 +532,12 @@ def load_model_from_shards_streamed(
         except Exception:
             pass
 
-    _log_mem_breadcrumb("pre-barrier after disjoint shard load", rank, is_main=is_main)
     if dist.is_initialized():
         dist.barrier()
 
-    _broadcast_missing_tensors_from_owner(
-        model=model,
-        dtype=dtype,
-        rank=rank,
-        world_size=world_size,
-        is_main=is_main,
-        max_meta_keys=64,
-    )
-
-    if hasattr(model, "tie_weights"):
-        try:
-            model.tie_weights()
-        except Exception:
-            pass
-
-    remaining_meta = [n for n, p in model.named_parameters() if p.is_meta] + [
-        n for n, b in model.named_buffers() if b.is_meta
-    ]
-    if remaining_meta:
-        if is_main:
-            print(
-                f"[WARN] {len(remaining_meta)} tensor(s) still on meta after disjoint shard stream; "
-                f"falling back to low_cpu_mem_usage load + CPUOffload.",
-                flush=True,
-            )
-        del model
-        _release_memory(device)
-        if dist.is_initialized():
-            dist.barrier()
-        model = AutoModelForCausalLM.from_pretrained(
-            str(load_path),
-            dtype=dtype,
-            low_cpu_mem_usage=True,
-            device_map=None,
-        )
-        return model, True, True
-
-    post_avail = _mem_available_gib()
-    force_offload = bool(mode == "kaggle" and post_avail is not None and post_avail < 16.0)
-    if force_offload and is_main:
-        print(
-            f"[WARN] Post-stream MemAvailable={post_avail:.1f} GiB (< 16.0 GiB); "
-            f"enabling FSDP CPUOffload fallback for Kaggle safety.",
-            flush=True,
-        )
-
     if is_main:
-        print(
-            f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}); "
-            f"skipping full-model broadcast (cpu_offload={force_offload}).",
-            flush=True,
-        )
-    return model, False, force_offload
+        print(f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}).", flush=True)
+    return model, True, False
 
 
 def wrap_fsdp(
@@ -1323,10 +1176,9 @@ def main():
     sync_module_states_fsdp = True
     effective_cpu_offload = args.fsdp_cpu_offload
     if use_fsdp and world_size > 1:
-        model, sync_module_states_fsdp, force_offload = load_model_from_shards_streamed(
+        model, sync_module_states_fsdp, force_offload = load_model_rank_owned(
             load_path=load_path,
             dtype=dtype,
-            device=device,
             rank=rank,
             world_size=world_size,
             is_main=is_main,
