@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from huggingface_hub import HfApi
@@ -72,6 +73,37 @@ def run_step(title: str, cmd: list[str], cwd: Path | None = None):
     print("=" * 78)
     print("CMD:", " ".join(cmd))
     subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
+
+
+def resolve_accelerator(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    try:
+        import torch_xla.core.xla_model as xm  # noqa: F401
+        return "xla"
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "rocm" if getattr(torch.version, "hip", None) else "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def trigger_shutdown(grace_sec: int = 10):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    time.sleep(max(0, grace_sec))
+    for cmd in (["shutdown", "-h", "now"], ["sudo", "-n", "shutdown", "-h", "now"], ["systemctl", "poweroff"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                return
+        except FileNotFoundError:
+            continue
+    print("[SHUTDOWN] Export verified; no privileged shutdown binary available. Stop the session manually.")
 
 
 def ensure_llamacpp_ready(llamacpp_dir: Path, llamacpp_repo: str):
@@ -150,7 +182,13 @@ def run_preflight(args) -> bool:
         if not (SCRIPTS_DIR / script_name).exists():
             failures.append(f"Missing pipeline script: {SCRIPTS_DIR / script_name}")
 
-    for pkg in ("torch", "transformers", "safetensors", "huggingface_hub", "pyarrow", "PIL", "peft", "bitsandbytes", "torchao"):
+    accel = resolve_accelerator(args.accelerator)
+    required_pkgs = ["torch", "transformers", "safetensors", "huggingface_hub", "pyarrow", "PIL", "peft", "torchao"]
+    if accel in ("cuda", "rocm") and args.mode == "kaggle":
+        required_pkgs.append("bitsandbytes")
+    if accel == "xla":
+        required_pkgs.append("torch_xla")
+    for pkg in required_pkgs:
         try:
             __import__(pkg)
         except ImportError:
@@ -180,7 +218,7 @@ def run_preflight(args) -> bool:
         )
 
     print("\n" + "-" * 78)
-    print(f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | StartStage={args.stage}")
+    print(f"PREFLIGHT SUMMARY | Tier={args.tier} | Variant={args.variant} | Mode={args.mode} | Accel={accel} | StartStage={args.stage}")
     print(f"Work Dir: {args.work_dir} ({free_gb:.1f} GB free)")
     print(f"Data Dir: {args.data_dir}")
     print(f"llama.cpp Dir: {args.llamacpp_dir} (repo: {args.llamacpp_repo})")
@@ -221,6 +259,9 @@ def main():
     parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID for Stage 3")
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with latest Stage 3 checkpoint")
     parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest Stage 3 checkpoint every N tokens")
+    parser.add_argument("--accelerator", choices=["auto", "cuda", "rocm", "xla", "cpu"], default="auto")
+    parser.add_argument("--shutdown-on-export", action="store_true", help="Shut down session only after export/upload succeeds")
+    parser.add_argument("--shutdown-grace-sec", type=int, default=10)
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -236,6 +277,7 @@ def main():
     final_name = format_final_name(args.tier, args.variant)
     final_model_dir = args.work_dir / final_name
     upcycled_dir = args.work_dir / tier_cfg["upcycled_dir"]
+    accel = resolve_accelerator(args.accelerator)
 
     # Stage 1: Heretic base preparation
     if args.stage <= 1 and not has_safetensors(final_model_dir):
@@ -275,6 +317,7 @@ def main():
                 "--work-dir", str(args.work_dir),
                 "--data-dir", str(args.data_dir),
                 "--grad-accum", str(args.grad_accum),
+                "--accelerator", accel,
                 "--ckpt-every-tokens", str(args.ckpt_every_tokens),
             ]
             if args.resume_from:
@@ -313,6 +356,16 @@ def main():
         run_step("STAGE 5/5: Upload Artifacts to Hugging Face Hub", cmd5)
 
     print("\n[PIPELINE COMPLETE] Finished requested Project Ikusei stages.")
+
+    export_verified = has_safetensors(final_model_dir) or has_gguf(final_model_dir)
+    if args.shutdown_on_export and export_verified:
+        if accel == "xla":
+            try:
+                import torch_xla.core.xla_model as xm
+                xm.rendezvous("ikusei_export_done")
+            except Exception:
+                pass
+        trigger_shutdown(args.shutdown_grace_sec)
 
 
 if __name__ == "__main__":

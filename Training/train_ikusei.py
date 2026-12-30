@@ -33,6 +33,33 @@ TIER_UPCYCLED = {
 PHASE_ORDER = {"phase1": 1, "phase2": 2, "qat": 3}
 
 
+def resolve_device(accelerator: str) -> tuple[str, torch.device]:
+    if accelerator == "auto":
+        try:
+            import torch_xla.core.xla_model as xm
+            return "xla", xm.xla_device()
+        except Exception:
+            pass
+        if torch.cuda.is_available():
+            backend = "rocm" if getattr(torch.version, "hip", None) else "cuda"
+            return backend, torch.device("cuda")
+        return "cpu", torch.device("cpu")
+    if accelerator == "xla":
+        import torch_xla.core.xla_model as xm
+        return "xla", xm.xla_device()
+    if accelerator in ("cuda", "rocm"):
+        return accelerator, torch.device("cuda")
+    return "cpu", torch.device("cpu")
+
+
+def sync_accelerator(backend: str):
+    if backend == "xla":
+        import torch_xla.core.xla_model as xm
+        xm.mark_step()
+    elif backend in ("cuda", "rocm") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def preflight_check(args) -> bool:
     failures = []
     _, upcycled_dir_name, _, min_vram_full = TIER_UPCYCLED[args.tier]
@@ -56,15 +83,21 @@ def preflight_check(args) -> bool:
     else:
         print(f"[INFO] Local dataset not at {local_ds}; will download {ds_repo} during setup.")
 
-    if not torch.cuda.is_available():
-        failures.append("No CUDA GPU detected; training requires GPU acceleration.")
-    else:
+    backend, _ = resolve_device(args.accelerator)
+    if backend in ("cuda", "rocm"):
+        if not torch.cuda.is_available():
+            failures.append("No GPU detected; training requires GPU or XLA acceleration.")
         total_vram = sum(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count())) / (1024**3)
         req_vram = 28.0 if args.mode == "kaggle" else min_vram_full
         if total_vram < req_vram:
             failures.append(f"Insufficient VRAM for tier='{args.tier}' mode='{args.mode}': {total_vram:.1f} GB detected, need >= {req_vram:.1f} GB.")
 
-    for pkg in ("peft", "bitsandbytes", "torchao"):
+    pkgs = ["peft", "torchao"]
+    if backend in ("cuda", "rocm") and args.mode == "kaggle":
+        pkgs.append("bitsandbytes")
+    if backend == "xla":
+        pkgs.append("torch_xla")
+    for pkg in pkgs:
         try:
             __import__(pkg)
         except ImportError:
@@ -182,8 +215,7 @@ def configure_phase2_trainable(model: nn.Module, mode: str):
     return model
 
 
-def build_optimizer(model: nn.Module, mode: str, expert_lr: float, backbone_lr: float):
-    import bitsandbytes as bnb
+def build_optimizer(model: nn.Module, mode: str, backend: str, expert_lr: float, backbone_lr: float):
     expert_params, backbone_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -197,9 +229,10 @@ def build_optimizer(model: nn.Module, mode: str, expert_lr: float, backbone_lr: 
         {"params": expert_params, "lr": expert_lr},
         {"params": backbone_params, "lr": backbone_lr},
     ]
-    if mode == "kaggle":
+    if mode == "kaggle" and backend in ("cuda", "rocm"):
+        import bitsandbytes as bnb
         return bnb.optim.PagedAdamW8bit(param_groups, weight_decay=0.01)
-    return torch.optim.AdamW(param_groups, weight_decay=0.01, fused=True)
+    return torch.optim.AdamW(param_groups, weight_decay=0.01, fused=(backend in ("cuda", "rocm")))
 
 
 def overwrite_latest_checkpoint(
@@ -275,9 +308,13 @@ def run_token_stage(
     initial_tokens_in_phase: int = 0,
     global_tokens_offset: int = 0,
     merged_lora: bool = False,
+    backend: str = "cuda",
+    device: torch.device | None = None,
 ):
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.train()
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    use_cuda_amp = backend in ("cuda", "rocm")
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_fp16 and use_cuda_amp))
     amp_dtype = torch.float16 if use_fp16 else torch.bfloat16
 
     processed_tokens = 0
@@ -296,21 +333,32 @@ def run_token_stage(
         if processed_tokens >= target_tokens:
             break
 
-        batch = {k: v.to("cuda", non_blocking=True) for k, v in batch.items()}
+        batch = {k: v.to(device, non_blocking=use_cuda_amp) for k, v in batch.items()}
 
-        with torch.amp.autocast("cuda", dtype=amp_dtype):
+        if use_cuda_amp:
+            amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype)
+        else:
+            amp_ctx = torch.amp.autocast("cpu", enabled=False)
+        with amp_ctx:
             outputs = model(**batch)
             loss, metrics = compute_ikusei_loss(outputs, batch["labels"], moe_cfg)
             loss = loss / grad_accum
 
-        scaler.scale(loss).backward()
+        (scaler.scale(loss) if use_cuda_amp else loss).backward()
         step += 1
 
         if step % grad_accum == 0:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
+            if use_cuda_amp:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                if backend == "xla":
+                    import torch_xla.core.xla_model as xm
+                    xm.mark_step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
 
@@ -343,7 +391,9 @@ def run_token_stage(
 
 
 @torch.no_grad()
-def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, target_tokens: int, use_fp16: bool):
+def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, target_tokens: int, use_fp16: bool, backend: str = "cuda", device: torch.device | None = None):
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda_amp = backend in ("cuda", "rocm")
     model.eval()
     amp_dtype = torch.float16 if use_fp16 else torch.bfloat16
     total_lm, total_mtp, batches, seen_tokens = 0.0, 0.0, 0, 0
@@ -352,8 +402,9 @@ def run_verification_pass(model: nn.Module, loader: DataLoader, moe_cfg: dict, t
         if seen_tokens >= target_tokens:
             break
         seen_tokens += int(batch.pop("approx_tokens").sum().item())
-        batch = {k: v.to("cuda", non_blocking=True) for k, v in batch.items()}
-        with torch.amp.autocast("cuda", dtype=amp_dtype):
+        batch = {k: v.to(device, non_blocking=use_cuda_amp) for k, v in batch.items()}
+        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_cuda_amp else torch.amp.autocast("cpu", enabled=False)
+        with amp_ctx:
             outputs = model(**batch)
             _, metrics = compute_ikusei_loss(outputs, batch["labels"], moe_cfg)
         total_lm += metrics["lm"]
@@ -377,6 +428,7 @@ def main():
     parser.add_argument("--resume-from", type=str, default=None, help="Local checkpoint path or HF model repo ID to resume from")
     parser.add_argument("--ckpt-repo", type=str, default=None, help="Private HF model repo overwritten with the single latest checkpoint")
     parser.add_argument("--ckpt-every-tokens", type=int, default=5_000_000, help="Overwrite latest checkpoint every N tokens")
+    parser.add_argument("--accelerator", choices=["auto", "cuda", "rocm", "xla", "cpu"], default="auto")
     args = parser.parse_args()
 
     if not preflight_check(args):
@@ -386,6 +438,7 @@ def main():
     upcycled_path = args.work_dir / upcycled_dir_name
     final_name = f"{tier_name}-{args.variant.upper() if args.variant == 'maia' else args.variant.capitalize()}-{arch_suffix}"
     latest_dir = args.work_dir / f"latest_ckpt_{final_name}"
+    backend, device = resolve_device(args.accelerator)
 
     resume_dir = None
     resume_state = {}
@@ -403,7 +456,7 @@ def main():
         snapshot_download(repo_id=ds_repo, repo_type="dataset", local_dir=str(dl_root))
         local_ds = dl_root / "data"
 
-    use_fp16 = args.mode == "kaggle"
+    use_fp16 = (args.mode == "kaggle" and backend in ("cuda", "rocm"))
     dtype = torch.float16 if use_fp16 else torch.bfloat16
     max_seq = 4096 if args.mode == "kaggle" else 16384
 
@@ -413,8 +466,10 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         str(load_path),
         torch_dtype=dtype,
-        device_map="auto" if args.mode == "kaggle" else None,
+        device_map="auto" if (args.mode == "kaggle" and backend in ("cuda", "rocm")) else None,
     )
+    if backend == "xla":
+        model = model.to(device)
     model.gradient_checkpointing_enable()
 
     train_ds = IkuseiParquetStream(list(local_ds.glob("train-*.parquet")), processor, max_seq)
@@ -435,7 +490,7 @@ def main():
         if p1_start < 20_000_000:
             print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
             configure_phase1_trainable(model)
-            opt1 = build_optimizer(model, args.mode, expert_lr=1.5e-4, backbone_lr=0.0)
+            opt1 = build_optimizer(model, args.mode, backend, expert_lr=1.5e-4, backbone_lr=0.0)
             sched1 = get_cosine_schedule_with_warmup(opt1, num_warmup_steps=100, num_training_steps=2000)
             run_token_stage(
                 model=model,
@@ -454,16 +509,18 @@ def main():
                 initial_tokens_in_phase=p1_start,
                 global_tokens_offset=0,
                 merged_lora=False,
+                backend=backend,
+                device=device,
             )
             del opt1, sched1
-            torch.cuda.empty_cache()
+            sync_accelerator(backend)
 
     if res_rank <= 2:
         p2_start = res_tokens if res_rank == 2 else 0
         if p2_start < 40_000_000:
             print(f"\n=== Phase 2: Domain & Attention Adaptation (40M Tokens | mode={args.mode} | start={p2_start:,}) ===")
             model = configure_phase2_trainable(model, args.mode)
-            opt2 = build_optimizer(model, args.mode, expert_lr=5e-5, backbone_lr=1e-5)
+            opt2 = build_optimizer(model, args.mode, backend, expert_lr=5e-5, backbone_lr=1e-5)
             sched2 = get_cosine_schedule_with_warmup(opt2, num_warmup_steps=100, num_training_steps=4000)
             run_token_stage(
                 model=model,
@@ -482,9 +539,11 @@ def main():
                 initial_tokens_in_phase=p2_start,
                 global_tokens_offset=20_000_000,
                 merged_lora=False,
+                backend=backend,
+                device=device,
             )
             del opt2, sched2
-            torch.cuda.empty_cache()
+            sync_accelerator(backend)
 
     if args.mode == "kaggle" and not already_merged and hasattr(model, "merge_and_unload"):
         print("[MERGE] Folding Phase 2 LoRA adapters into base weights before 4-bit QAT...")
@@ -505,7 +564,7 @@ def main():
             else:
                 p.requires_grad = True
 
-        opt3 = build_optimizer(model, args.mode, expert_lr=5e-6, backbone_lr=2e-6)
+        opt3 = build_optimizer(model, args.mode, backend, expert_lr=5e-6, backbone_lr=2e-6)
         sched3 = get_cosine_schedule_with_warmup(opt3, num_warmup_steps=50, num_training_steps=1500)
         run_token_stage(
             model=model,
@@ -524,10 +583,12 @@ def main():
             initial_tokens_in_phase=q_start,
             global_tokens_offset=60_000_000,
             merged_lora=already_merged,
+            backend=backend,
+            device=device,
         )
         model = qat_quantizer.convert(model)
 
-    run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16)
+    run_verification_pass(model, verify_loader, moe_cfg, 10_000_000, use_fp16, backend=backend, device=device)
 
     final_out = args.work_dir / final_name
     final_out.mkdir(parents=True, exist_ok=True)
