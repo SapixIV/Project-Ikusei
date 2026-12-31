@@ -138,9 +138,10 @@ def init_dist_if_needed(backend: str, nccl_timeout_sec: int = 1800) -> tuple[int
     if backend in ("cuda", "rocm") and torch.cuda.is_available():
         if world_size > 1:
             timeout_sec = max(600, int(nccl_timeout_sec))
-            os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-            os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(timeout_sec))
-            os.environ.setdefault("NCCL_TIMEOUT", str(timeout_sec))
+            os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+            os.environ["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = str(timeout_sec)
+            os.environ["NCCL_TIMEOUT"] = str(timeout_sec)
+            os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "0"
             device = torch.device(f"cuda:{local_rank}")
             if not dist.is_initialized():
                 pg_timeout = datetime.timedelta(seconds=timeout_sec)
@@ -643,27 +644,39 @@ def wrap_fsdp(
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             return
         pg = dist.group.WORLD
-        chunk_elems = 64 * 1024 * 1024  # ~128 MB in fp16 per collective
+        world_sz = dist.get_world_size()
+        chunk_elems = 32 * 1024 * 1024  # ~64 MB in fp16 per collective
 
         def _sync_tensor(name: str, t: torch.Tensor) -> None:
-            if t.device.type == "meta":
-                t_local = torch.empty(t.shape, dtype=t.dtype, device=device)
-            else:
-                t_local = t.to(device=device, non_blocking=False)
-            numel = t_local.numel()
+            numel = t.numel()
             if numel == 0:
                 if t.device.type == "meta":
-                    _assign_tensor_to_module(root_module, name, t_local.cpu(), dtype=t_local.dtype)
+                    _assign_tensor_to_module(root_module, name, torch.empty(t.shape, dtype=t.dtype, device="cpu"), dtype=t.dtype)
                 return
-            flat = t_local.view(-1)
-            for start in range(0, numel, chunk_elems):
-                end = min(numel, start + chunk_elems)
-                dist.broadcast(flat[start:end], src=0, group=pg)
-            if t.device.type == "meta":
-                _assign_tensor_to_module(root_module, name, t_local.cpu(), dtype=t_local.dtype)
-            elif t.device != device:
-                t.data = t_local.to(device=t.device)
-            del t_local
+            buf = torch.empty(min(numel, chunk_elems), dtype=t.dtype, device=device)
+            if rank == 0:
+                src_flat = t.detach().reshape(-1)
+                out_chunks = [] if t.device.type == "meta" else None
+                for start in range(0, numel, chunk_elems):
+                    end = min(numel, start + chunk_elems)
+                    n = end - start
+                    buf[:n].copy_(src_flat[start:end], non_blocking=False)
+                    dist.broadcast(buf[:n], src=0, group=pg)
+                    if out_chunks is not None:
+                        out_chunks.append(buf[:n].cpu())
+                if out_chunks is not None:
+                    merged = torch.cat(out_chunks, dim=0).view(t.shape)
+                    _assign_tensor_to_module(root_module, name, merged, dtype=t.dtype)
+            else:
+                chunks = []
+                for start in range(0, numel, chunk_elems):
+                    end = min(numel, start + chunk_elems)
+                    n = end - start
+                    dist.broadcast(buf[:n], src=0, group=pg)
+                    chunks.append(buf[:n].cpu())
+                merged = torch.cat(chunks, dim=0).view(t.shape)
+                _assign_tensor_to_module(root_module, name, merged, dtype=t.dtype)
+            del buf
 
         if rank == 0:
             state_items = list(root_module.named_parameters()) + list(root_module.named_buffers())
@@ -681,15 +694,16 @@ def wrap_fsdp(
                 tensor = param_map.get(name) if name in param_map else buf_map.get(name)
                 if tensor is not None:
                     _sync_tensor(name, tensor)
-        if rank == 0:
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+        if world_sz > 1:
+            dist.barrier()
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     do_chunked_sync = bool((sync_module_states or has_meta) and dist.is_initialized() and dist.get_world_size() > 1)
     if do_chunked_sync:
         if rank == 0:
-            print("[FSDP] Syncing parameters/buffers in 64M-element chunks to avoid NCCL broadcast timeout...", flush=True)
+            print("[FSDP] Syncing parameters/buffers in 32M-element chunks to avoid NCCL broadcast timeout...", flush=True)
         _chunked_sync_from_rank0(model)
         has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
 
@@ -1317,9 +1331,12 @@ def main():
             is_main=is_main,
             mode=args.mode,
         )
-        if force_offload and not effective_cpu_offload:
+        force_offload_tensor = torch.tensor([1 if force_offload else 0], device=device, dtype=torch.int32)
+        dist.all_reduce(force_offload_tensor, op=dist.ReduceOp.MAX)
+        any_force_offload = bool(force_offload_tensor.item() > 0)
+        if any_force_offload and not effective_cpu_offload:
             if is_main:
-                print("[MEM] Host RAM < 10 GiB; enabling FSDP CPU offload for safety.", flush=True)
+                print("[MEM] Host RAM < 10 GiB; enabling FSDP CPU offload symmetrically across ranks.", flush=True)
             effective_cpu_offload = True
             if args.fsdp_sharding_strategy == "FULL_SHARD":
                 if is_main:
