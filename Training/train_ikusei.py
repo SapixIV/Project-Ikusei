@@ -493,45 +493,33 @@ def load_model_rank_owned(
     is_main: bool,
     mode: str = "kaggle",
 ) -> tuple[nn.Module, bool, bool]:
-    """Rank-owned loading for FSDP:
-    - In `kaggle` mode with `world_size > 1`, rank 0 loads the model once on CPU
-      (low_cpu_mem_usage=True), while non-zero ranks instantiate a `meta` skeleton.
-      FSDP then syncs module states from rank 0 without duplicating shard reads or
-      running per-tensor all_gather_object across ranks.
-    - In non-kaggle mode, falls back to disjoint shard streaming per rank.
+    """Disjoint shard-owned loading for FSDP across ranks.
+    Each rank opens only its own subset of safetensors shards (`shards[rank::world_size]`)
+    into a meta skeleton, avoiding rank-0 full-model CPU duplication and broadcast spikes.
+    Falls back to rank-0 from_pretrained only if no safetensors shards are present.
     Returns (model, sync_module_states_fsdp, force_cpu_offload).
     """
     cfg = AutoConfig.from_pretrained(str(load_path))
     shards = _resolve_safetensors_shards(load_path)
 
-    if mode == "kaggle" and world_size > 1:
+    if not shards:
         if is_main:
-            _log_mem_breadcrumb("rank-0 load start (kaggle rank-owned)", rank, is_main=True)
+            _log_mem_breadcrumb("rank-0 fallback load start (no shards)", rank, is_main=True)
             model = AutoModelForCausalLM.from_pretrained(
                 str(load_path),
                 dtype=dtype,
                 low_cpu_mem_usage=True,
                 device_map=None,
             )
-            _log_mem_breadcrumb("rank-0 load complete", rank, is_main=True)
+            _log_mem_breadcrumb("rank-0 fallback load complete", rank, is_main=True)
         else:
             with torch.device("meta"):
                 model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
         avail_gib = _mem_available_gib()
-        # Only suggest offload if host RAM is critically low (< 10 GiB); avoid overriding
-        # explicit --fsdp-cpu-offload=False on borderline runs unless truly constrained.
         suggest_offload = bool(avail_gib is not None and avail_gib < 10.0)
         return model, True, suggest_offload
 
-    if not shards:
-        model = AutoModelForCausalLM.from_pretrained(
-            str(load_path),
-            dtype=dtype,
-            low_cpu_mem_usage=True,
-            device_map=None,
-        )
-        return model, True, False
-
+    _log_mem_breadcrumb(f"disjoint shard load start (shards={len(shards)})", rank, is_main=is_main)
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
 
@@ -556,9 +544,11 @@ def load_model_rank_owned(
     if dist.is_initialized():
         dist.barrier()
 
-    if is_main:
-        print(f"[SHARD-LOAD] Disjoint load complete ({assigned} local tensors on r{rank}).", flush=True)
-    return model, True, False
+    _log_mem_breadcrumb(f"disjoint shard load complete ({assigned} tensors)", rank, is_main=is_main)
+    avail_gib = _mem_available_gib()
+    suggest_offload = bool(avail_gib is not None and avail_gib < 10.0)
+    # Disjoint shard loading already populates rank-owned weights; skip full rank-0 broadcast.
+    return model, False, suggest_offload
 
 
 def wrap_fsdp(
