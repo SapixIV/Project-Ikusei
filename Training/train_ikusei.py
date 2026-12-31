@@ -645,7 +645,7 @@ def wrap_fsdp(
             return
         pg = dist.group.WORLD
         world_sz = dist.get_world_size()
-        chunk_elems = 32 * 1024 * 1024  # ~64 MB in fp16 per collective
+        chunk_elems = 8 * 1024 * 1024  # ~16 MB in fp16 per collective
 
         def _sync_tensor(name: str, t: torch.Tensor) -> None:
             numel = t.numel()
@@ -656,44 +656,46 @@ def wrap_fsdp(
             buf = torch.empty(min(numel, chunk_elems), dtype=t.dtype, device=device)
             if rank == 0:
                 src_flat = t.detach().reshape(-1)
-                out_chunks = [] if t.device.type == "meta" else None
+                merged = torch.empty(numel, dtype=t.dtype, device="cpu") if t.device.type == "meta" else None
                 for start in range(0, numel, chunk_elems):
                     end = min(numel, start + chunk_elems)
                     n = end - start
                     buf[:n].copy_(src_flat[start:end], non_blocking=False)
                     dist.broadcast(buf[:n], src=0, group=pg)
-                    if out_chunks is not None:
-                        out_chunks.append(buf[:n].cpu())
-                if out_chunks is not None:
-                    merged = torch.cat(out_chunks, dim=0).view(t.shape)
-                    _assign_tensor_to_module(root_module, name, merged, dtype=t.dtype)
+                    if merged is not None:
+                        merged[start:end].copy_(buf[:n].cpu(), non_blocking=False)
+                if merged is not None:
+                    _assign_tensor_to_module(root_module, name, merged.view(t.shape), dtype=t.dtype)
             else:
-                chunks = []
+                merged = torch.empty(numel, dtype=t.dtype, device="cpu")
                 for start in range(0, numel, chunk_elems):
                     end = min(numel, start + chunk_elems)
                     n = end - start
                     dist.broadcast(buf[:n], src=0, group=pg)
-                    chunks.append(buf[:n].cpu())
-                merged = torch.cat(chunks, dim=0).view(t.shape)
-                _assign_tensor_to_module(root_module, name, merged, dtype=t.dtype)
+                    merged[start:end].copy_(buf[:n].cpu(), non_blocking=False)
+                _assign_tensor_to_module(root_module, name, merged.view(t.shape), dtype=t.dtype)
             del buf
 
         if rank == 0:
             state_items = list(root_module.named_parameters()) + list(root_module.named_buffers())
             names = [n for n, _ in state_items]
             dist.broadcast_object_list([names], src=0)
-            for name, tensor in state_items:
+            for idx, (name, tensor) in enumerate(state_items):
                 _sync_tensor(name, tensor)
+                if (idx + 1) % 16 == 0:
+                    gc.collect()
         else:
             name_holder = [None]
             dist.broadcast_object_list(name_holder, src=0)
             names = name_holder[0] or []
             param_map = dict(root_module.named_parameters())
             buf_map = dict(root_module.named_buffers())
-            for name in names:
+            for idx, name in enumerate(names):
                 tensor = param_map.get(name) if name in param_map else buf_map.get(name)
                 if tensor is not None:
                     _sync_tensor(name, tensor)
+                if (idx + 1) % 16 == 0:
+                    gc.collect()
         if world_sz > 1:
             dist.barrier()
         gc.collect()
@@ -703,7 +705,7 @@ def wrap_fsdp(
     do_chunked_sync = bool((sync_module_states or has_meta) and dist.is_initialized() and dist.get_world_size() > 1)
     if do_chunked_sync:
         if rank == 0:
-            print("[FSDP] Syncing parameters/buffers in 32M-element chunks to avoid NCCL broadcast timeout...", flush=True)
+            print("[FSDP] Syncing parameters/buffers in 8M-element chunks to avoid NCCL broadcast timeout...", flush=True)
         _chunked_sync_from_rank0(model)
         has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
 
