@@ -130,17 +130,21 @@ class ProcessorBundle:
         return self.processor(*args, **kwargs)
 
 
-def init_dist_if_needed(backend: str) -> tuple[int, int, int, torch.device, bool]:
+def init_dist_if_needed(backend: str, nccl_timeout_sec: int = 1800) -> tuple[int, int, int, torch.device, bool]:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
     if backend in ("cuda", "rocm") and torch.cuda.is_available():
         if world_size > 1:
+            timeout_sec = max(600, int(nccl_timeout_sec))
             os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(timeout_sec))
+            os.environ.setdefault("NCCL_TIMEOUT", str(timeout_sec))
             device = torch.device(f"cuda:{local_rank}")
             if not dist.is_initialized():
-                dist.init_process_group(backend="nccl", device_id=device)
+                pg_timeout = datetime.timedelta(seconds=timeout_sec)
+                dist.init_process_group(backend="nccl", device_id=device, timeout=pg_timeout)
             torch.cuda.set_device(local_rank)
             return rank, local_rank, world_size, device, True
         return 0, 0, 1, torch.device("cuda"), False
@@ -635,6 +639,60 @@ def wrap_fsdp(
     policies_tuned.append(partial(size_based_auto_wrap_policy, min_num_params=min_params))
     auto_wrap_policy = partial(_or_policy, policies=policies_tuned) if policies_tuned else None
 
+    def _chunked_sync_from_rank0(root_module: nn.Module) -> None:
+        if not dist.is_initialized() or dist.get_world_size() <= 1:
+            return
+        pg = dist.group.WORLD
+        chunk_elems = 64 * 1024 * 1024  # ~128 MB in fp16 per collective
+
+        def _sync_tensor(name: str, t: torch.Tensor) -> None:
+            if t.device.type == "meta":
+                t_local = torch.empty(t.shape, dtype=t.dtype, device=device)
+            else:
+                t_local = t.to(device=device, non_blocking=False)
+            numel = t_local.numel()
+            if numel == 0:
+                if t.device.type == "meta":
+                    _assign_tensor_to_module(root_module, name, t_local.cpu(), dtype=t_local.dtype)
+                return
+            flat = t_local.view(-1)
+            for start in range(0, numel, chunk_elems):
+                end = min(numel, start + chunk_elems)
+                dist.broadcast(flat[start:end], src=0, group=pg)
+            if t.device.type == "meta":
+                _assign_tensor_to_module(root_module, name, t_local.cpu(), dtype=t_local.dtype)
+            elif t.device != device:
+                t.data = t_local.to(device=t.device)
+            del t_local
+
+        if rank == 0:
+            state_items = list(root_module.named_parameters()) + list(root_module.named_buffers())
+            names = [n for n, _ in state_items]
+            dist.broadcast_object_list([names], src=0)
+            for name, tensor in state_items:
+                _sync_tensor(name, tensor)
+        else:
+            name_holder = [None]
+            dist.broadcast_object_list(name_holder, src=0)
+            names = name_holder[0] or []
+            param_map = dict(root_module.named_parameters())
+            buf_map = dict(root_module.named_buffers())
+            for name in names:
+                tensor = param_map.get(name) if name in param_map else buf_map.get(name)
+                if tensor is not None:
+                    _sync_tensor(name, tensor)
+        if rank == 0:
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    do_chunked_sync = bool((sync_module_states or has_meta) and dist.is_initialized() and dist.get_world_size() > 1)
+    if do_chunked_sync:
+        if rank == 0:
+            print("[FSDP] Syncing parameters/buffers in 64M-element chunks to avoid NCCL broadcast timeout...", flush=True)
+        _chunked_sync_from_rank0(model)
+        has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
+
     fsdp_kwargs = dict(
         sharding_strategy=strategy_map[strategy_name],
         mixed_precision=mp_policy,
@@ -643,7 +701,7 @@ def wrap_fsdp(
         device_id=device,
         param_init_fn=_meta_init_fn if has_meta else None,
         use_orig_params=True,
-        sync_module_states=(sync_module_states or has_meta),
+        sync_module_states=False,
         limit_all_gathers=True,
         backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
         forward_prefetch=False,
@@ -1184,9 +1242,10 @@ def main():
     parser.add_argument(
         "--fsdp-sharding-strategy",
         choices=["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"],
-        default="FULL_SHARD",
+        default="SHARD_GRAD_OP",
     )
     parser.add_argument("--fsdp-cpu-offload", action="store_true")
+    parser.add_argument("--nccl-timeout-sec", type=int, default=1800)
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--require-multimodal", action="store_true")
     parser.add_argument("--train-modal-towers", action="store_true")
@@ -1194,7 +1253,7 @@ def main():
     args = parser.parse_args()
 
     backend, _ = resolve_device(args.accelerator)
-    rank, _, world_size, device, use_fsdp = init_dist_if_needed(backend)
+    rank, _, world_size, device, use_fsdp = init_dist_if_needed(backend, nccl_timeout_sec=args.nccl_timeout_sec)
     if args.fsdp and not use_fsdp:
         args.fsdp = False
     is_main = (rank == 0)
@@ -1262,6 +1321,14 @@ def main():
             if is_main:
                 print("[MEM] Host RAM < 10 GiB; enabling FSDP CPU offload for safety.", flush=True)
             effective_cpu_offload = True
+            if args.fsdp_sharding_strategy == "FULL_SHARD":
+                if is_main:
+                    print(
+                        "[MEM] Switching FSDP sharding strategy from FULL_SHARD to SHARD_GRAD_OP "
+                        "to avoid CPU-offload broadcast stalls.",
+                        flush=True,
+                    )
+                args.fsdp_sharding_strategy = "SHARD_GRAD_OP"
         dist.barrier()
         _release_memory(device)
     else:
@@ -1297,6 +1364,10 @@ def main():
                 print(f"\n=== Phase 1: Router & Expert Warmup (20M Tokens | start={p1_start:,}) ===")
             configure_phase1_trainable(model)
             if use_fsdp:
+                if dist.is_initialized():
+                    dist.barrier()
+                if is_main:
+                    print(f"[FSDP] Wrapping Phase 1 model (strategy={args.fsdp_sharding_strategy}, offload={effective_cpu_offload}, timeout={args.nccl_timeout_sec}s)...", flush=True)
                 try:
                     model = wrap_fsdp(
                         model,
