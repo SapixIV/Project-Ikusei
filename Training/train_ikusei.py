@@ -594,7 +594,14 @@ def wrap_fsdp(
     auto_wrap_policy = partial(_or_policy, policies=policies) if policies else None
 
     def _meta_init_fn(module: nn.Module) -> None:
-        module.to_empty(device=device, recurse=False)
+        for p in module.parameters(recurse=False):
+            if p.is_meta:
+                module.to_empty(device=device, recurse=False)
+                return
+        for b in module.buffers(recurse=False):
+            if b.is_meta:
+                module.to_empty(device=device, recurse=False)
+                return
 
     has_meta = any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers())
     offload = CPUOffload(offload_params=True) if cpu_offload else None
